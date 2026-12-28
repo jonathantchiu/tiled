@@ -1,0 +1,83 @@
+{
+  "model": "qwen4-35b-a3b-uncensored-heretic-v3",
+  "context": 65536,
+  "memory": {
+    "pass": true,
+    "lowestFreePercent": 19,
+    "highestSwapMb": 17693.5,
+    "word": "marigold",
+    "reply": "marigold\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n",
+    "ok": true,
+    "outcome": "done",
+    "seconds": 320.733,
+    "firstTokenSeconds": 316.765,
+    "inputTokens": 43002,
+    "tokensPerSecond": 41.1,
+    "shortened": false
+  },
+  "sharing": {
+    "pass": true,
+    "mixed": false,
+    "chats": [
+      {
+        "word": "juniper",
+        "reply": "juniper\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n2",
+        "ok": true,
+        "outcome": "done",
+        "seconds": 220.405,
+        "firstTokenSeconds": 60.648,
+        "inputTokens": 19922,
+        "tokensPerSecond": 1,
+        "shortened": false
+      },
+      {
+        "word": "cobalt",
+        "reply": "cobalt\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21",
+        "ok": true,
+        "outcome": "done",
+        "seconds": 272.43,
+        "firstTokenSeconds": 190.505,
+        "inputTokens": 19925,
+        "tokensPerSecond": 2,
+        "shortened": false
+      },
+      {
+        "word": "saffron",
+        "reply": "saffron\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n2",
+        "ok": true,
+        "outcome": "done",
+        "seconds": 274.454,
+        "firstTokenSeconds": 269.759,
+        "inputTokens": 19927,
+        "tokensPerSecond": 36.3,
+        "shortened": false
+      }
+    ]
+  },
+  "thinking": {
+    "pass": true,
+    "low": [
+      39,
+      0,
+      5
+    ],
+    "high": [
+      8,
+      411,
+      573
+    ]
+  },
+  "skills": {
+    "pass": true,
+    "listed": "greet-plain\nopencode\nreport",
+    "hiddenByHeader": {
+      "started": true,
+      "reply": "Hello! HIDDEN-9"
+    },
+    "hiddenByRule": {
+      "visible": false,
+      "started": true,
+      "reply": "Hello! PLAIN-7"
+    }
+  }
+}

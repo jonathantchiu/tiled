@@ -123,9 +123,9 @@ All other shades are calculated from these. **(proposed)** The mockup's color pi
 
 | | Muse 1.5 | Qwen4 |
 |---|---|---|
-| Role | Main model | Quick, simple jobs |
-| Status | Passed the engine test, 10 of 10 jobs | Downloaded and verified, but not yet listed by Bionic |
-| Speed on this Mac | 12.8 tok/s writing, about 15 s before the first word in a new session | Not measured |
+| Role | Main model, and the default for folders | Fast chat and simple jobs |
+| Status | Passed the engine test, 10 of 10 jobs | Passed, 9 of 10. Its one failure overwrote and deleted an existing file |
+| Speed on this Mac | 12.8 tok/s writing, about 15 s before the first word in a new session | 44.7 tok/s writing, about 2 s before the first word |
 
 - **One model is loaded at a time.** It loads with the first message and unloads after 10 idle minutes. Quitting the app also unloads it. If a chat is still working, the app asks before quitting.
 - **Context is 64K, not the 32K shown in the mockup.** OpenCode keeps at least 16K free for summarizing, which would take half of a 32K chat. Muse passed a 45,000-token chat at this size.
