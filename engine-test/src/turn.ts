@@ -17,6 +17,7 @@ export async function runTurn(api: Api, sessionID: string, text: string, decide:
   const turn: Turn = { outcome: 'timeout', reply: '', thinking: '', approvals: [], seconds: 0, firstTokenSeconds: null }
   const stop = new AbortController()
   const answered = new Set<string>()
+  let replying: string | undefined
 
   const answer = async (p: Permission) => {
     if (answered.has(p.id)) return
@@ -35,7 +36,12 @@ export async function runTurn(api: Api, sessionID: string, text: string, decide:
       if (data?.sessionID !== sessionID) continue
       if (type === 'session.text.delta' || type === 'session.reasoning.delta') {
         turn.firstTokenSeconds ??= elapsed()
-        turn[type === 'session.text.delta' ? 'reply' : 'thinking'] += data.delta
+        if (type === 'session.reasoning.delta') turn.thinking += data.delta
+        else {
+          if (data.assistantMessageID !== replying) turn.reply = '' // a new message replaces notes written between steps
+          replying = data.assistantMessageID
+          turn.reply += data.delta
+        }
       } else if (type === 'permission.asked') await answer(data)
       else if (type === 'session.execution.succeeded') return void (turn.outcome = 'done')
       else if (type === 'session.execution.failed') {

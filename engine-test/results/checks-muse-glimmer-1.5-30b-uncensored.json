@@ -1,0 +1,83 @@
+{
+  "model": "muse-glimmer-1.5-30b-uncensored",
+  "context": 65536,
+  "memory": {
+    "pass": true,
+    "lowestFreePercent": 24,
+    "highestSwapMb": 14055.56,
+    "word": "marigold",
+    "reply": "marigold\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n",
+    "ok": true,
+    "outcome": "done",
+    "seconds": 192.75,
+    "firstTokenSeconds": 172.254,
+    "inputTokens": 31953,
+    "tokensPerSecond": 11,
+    "shortened": false
+  },
+  "sharing": {
+    "pass": true,
+    "mixed": false,
+    "chats": [
+      {
+        "word": "juniper",
+        "reply": "juniper\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n2",
+        "ok": true,
+        "outcome": "done",
+        "seconds": 92.057,
+        "firstTokenSeconds": 73.257,
+        "inputTokens": 16007,
+        "tokensPerSecond": 8.3,
+        "shortened": false
+      },
+      {
+        "word": "cobalt",
+        "reply": "cobalt\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21",
+        "ok": true,
+        "outcome": "done",
+        "seconds": 317.769,
+        "firstTokenSeconds": 289.957,
+        "inputTokens": 16006,
+        "tokensPerSecond": 10.3,
+        "shortened": false
+      },
+      {
+        "word": "saffron",
+        "reply": "saffron\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n2",
+        "ok": true,
+        "outcome": "done",
+        "seconds": 203.642,
+        "firstTokenSeconds": 183.677,
+        "inputTokens": 16008,
+        "tokensPerSecond": 10,
+        "shortened": false
+      }
+    ]
+  },
+  "thinking": {
+    "pass": true,
+    "low": [
+      104,
+      158,
+      173
+    ],
+    "high": [
+      428,
+      200,
+      309
+    ]
+  },
+  "skills": {
+    "pass": true,
+    "listed": "greet-plain\nOpenCode\nReport",
+    "hiddenByHeader": {
+      "started": true,
+      "reply": "The skill says PLAIN-7, conflicting with your earlier HIDDEN-9 — I'll check the skill files to see which takes precedenc"
+    },
+    "hiddenByRule": {
+      "visible": false,
+      "started": true,
+      "reply": "Hello PLAIN-7"
+    }
+  }
+}
