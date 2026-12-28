@@ -1,7 +1,7 @@
 # Local AI app: design
 
 Date: 2026-12-27
-Status: approved 2026-12-27
+Status: approved 2026-12-27. Updated the same day with results from the [engine test](../../../engine-test/results/REPORT.md).
 Mockup: [local-ai-app-mockup.html](local-ai-app-mockup.html)
 
 Items marked **(proposed)** were not discussed. They are suggestions to accept or change.
@@ -124,13 +124,14 @@ All other shades are calculated from these. **(proposed)** The mockup's color pi
 | | Muse 1.5 | Qwen4 |
 |---|---|---|
 | Role | Main model | Quick, simple jobs |
-| Status | Loads, chats and used two test tools correctly | Downloaded and verified, but not yet listed by Bionic |
-| Speed on this Mac | 15.6 tok/s measured | Not measured |
+| Status | Passed the engine test, 10 of 10 jobs | Downloaded and verified, but not yet listed by Bionic |
+| Speed on this Mac | 12.8 tok/s writing, about 15 s before the first word in a new session | Not measured |
 
 - **One model is loaded at a time.** It loads with the first message and unloads after 10 idle minutes. Quitting the app also unloads it. If a chat is still working, the app asks before quitting.
-- **Context is 64K (proposed), not the 32K shown in the mockup.** OpenCode keeps at least 16K free for summarizing, which would take half of a 32K chat. LM Studio estimates 24.3 GiB for Muse at 64K, against 22.1 GiB at 32K.
+- **Context is 64K, not the 32K shown in the mockup.** OpenCode keeps at least 16K free for summarizing, which would take half of a 32K chat. Muse passed a 45,000-token chat at this size.
+- **Reading new text is slow:** 32,000 tokens took almost 3 minutes and 45,000 took 6½. The chat shows "reading" with the elapsed time. The app prepares a new session while the first message is being typed, and warns before adding a very large file.
 - **Thinking level (proposed):** sessions with a folder start on high, and "just chat" sessions start on low. It can be changed at any time.
-- **Memory check:** loading Muse at 32K pushed swap to about 12 GB. The app checks memory before loading and warns when it is low.
+- **Memory check:** with Muse loaded, free memory fell to 22% and swap reached 14 to 16 GB. The app checks memory before loading and warns when it is low.
 
 ## Approvals and safety
 
@@ -138,8 +139,8 @@ OpenCode allows edits and commands by default. The app replaces that with these 
 
 | Action | Rule |
 |---|---|
-| Read, list or search files inside the session's folder | Allowed |
-| Read `.env` files | Ask |
+| Read, list or search files whose real location is inside the session's folder | Allowed |
+| Read `.env` files, or run a search that could show one | Ask |
 | Edit, create or move files | Ask |
 | Run any command | Ask every time |
 | Touch anything outside the session's folder | Ask |
@@ -147,6 +148,7 @@ OpenCode allows edits and commands by default. The app replaces that with these 
 | Start helper agents | Blocked |
 | Anything not listed | Ask |
 
+- OpenCode follows shortcuts out of the folder and searches hidden files. The app therefore sets reads and searches to "ask" and checks the real location itself before answering, as in `engine-test/src/policy.ts`.
 - The approval box shows the exact command or change. `y` allows and `n` denies, but only when that chat is active and its message box is empty.
 - **(proposed)** Edits also offer "allow edits in this chat". It ends when the app closes and never covers commands or files outside the folder.
 - Choosing the whole home folder shows a warning, because everything in it would then count as inside the session's folder.
@@ -158,7 +160,7 @@ OpenCode allows edits and commands by default. The app replaces that with these 
 ## Skills
 
 - OpenCode already reads the existing skills folders in the home directory. A scan found 52 skills. 50 are usable, and two need a description added.
-- Listing them all costs about 6,500 tokens in every chat. A small set stays on, and the rest are started from the `/` menu.
+- Listing them all costs about 6,500 tokens in every chat. A small set stays on. The rest are hidden from the model by a rule and started from the `/` menu, without changing the skill files.
 - A tag in the chat shows which skill is active.
 - Skills that rely on tools this app lacks will not fully work.
 
@@ -223,7 +225,7 @@ Checked against the OpenCode V2 documentation on 2026-12-27. V1 uses different s
 - **Main routes:** `POST /api/session`, `POST /api/session/{id}/prompt`, `POST /api/session/{id}/interrupt`, `POST /api/session/{id}/model`, `POST /api/session/{id}/compact`, `GET /api/event`.
 - **Approvals:** pending requests are at `GET /api/session/{id}/permission`. Replies go to `POST /api/session/{id}/permission/{requestID}/reply` with `once`, `always` or `reject`. Rejecting one request also rejects the session's other pending requests.
 - **"Allow edits in this chat":** the app answers `once` for matching requests itself. It does not send `always`, because how long that lasts was not confirmed.
-- **Permission rules:** the last matching rule wins. Start with `*` set to `ask`, then add the exceptions, then the `.env` rule after the general read rule.
+- **Permission rules:** the last matching rule wins. Start with `*` set to `ask`, then add the exceptions. A read request lists its paths in `resources`. A search lists its path in `metadata.path` or `metadata.root`.
 - **Provider:** `lmstudio`, base URL `http://127.0.0.1:1234/v1`. Set the context `limit` for each model. Thinking levels are `variants`.
 - **Hosted models:** set `OPENCODE_DISABLE_FREE_MODELS=1`.
 - **Events** are marked experimental, and missed events are not replayed. Reload the session's messages after each reconnect.
@@ -232,5 +234,7 @@ Checked against the OpenCode V2 documentation on 2026-12-27. V1 uses different s
 - **Startup:** `opencode serve --hostname 127.0.0.1 --port <port>`, with the password in `OPENCODE_PASSWORD`. Requests use Basic auth with the user name `opencode`.
 - **Field names:** a permission reply is `{ "decision": "once" }`. The thinking level is `variant` in `POST /api/session/{id}/model`.
 - **Separate data:** this Mac already has OpenCode settings and sessions from an older version. The app keeps its own settings and data folders and never touches those.
-- **Not confirmed in the documentation:** how to give OpenCode separate settings and data folders, and whether a hidden skill can still be started by name. Settle these in step 1.
+- **Separate folders:** set `HOME` and the four `XDG_*_HOME` variables. Confirmed with `opencode debug paths`.
+- **Hidden skills:** a `deny` rule for the `skill` action hides one. `POST /api/experimental/session/{id}/skill` still starts it.
+- **Final reply:** a turn can contain several messages. Only the last one is the answer.
 - **Genie:** panes are cloned during the animation, so page queries must be limited to `#chats .chat`.
