@@ -62,7 +62,7 @@ function askBox(e: Extract<Entry, { kind: 'ask' }>, does: Actions): HTMLElement 
     if (all.some(b => b.disabled)) return
     for (const b of all) b.disabled = true
     const problem = await does.answer(ask.id, answer)
-    if (!problem || !box.isConnected) return
+    if (!problem) return
     error.textContent = problem
     for (const b of all) b.disabled = false
   }
@@ -97,7 +97,7 @@ function undoBox(e: Extract<Entry, { kind: 'undo' }>, does: Actions): HTMLElemen
     if (!e.preview.length) return el('div', 'undo', el('b', '', 'Nothing is left to change back.'), el('div', 'row', button('', 'ok', does.keep)))
     const words = { changed: 'goes back', deleted: 'comes back', added: 'moves out' }
     const moved = e.preview.some(c => c.kind === 'added') && el('p', '', 'New files move to an "undone" folder. They are not deleted.')
-    const later = e.preview.some(c => c.later) && el('p', 'warn', 'Some files were changed again since this reply. Those later changes go too.')
+    const later = e.preview.some(c => c.later) && el('p', 'warn', 'Some files may have changed again since this reply. Those later changes go too.')
     const row = el('div', 'row', button('y', 'change back', () => does.undo(e.preview)), button('', 'keep as it is', does.keep))
     return el('div', 'undo', el('b', '', 'This will change back:'), changeList(e.preview, words), moved, later, row)
   }

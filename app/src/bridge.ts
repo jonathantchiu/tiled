@@ -30,7 +30,8 @@ export interface Bridge {
   answer(session: string, id: string, answer: Answer): Promise<void>
   stop(session: string): Promise<void>
   setModel(session: string, model: string, level: Level): Promise<void>
-  shorten(session: string): Promise<void>
+  /** False when it was stopped before it began. */
+  shorten(session: string): Promise<boolean>
   undoList(session: string): Promise<Change[]>
   undo(session: string, expected: Change[]): Promise<void>
   /** Gives a chat a new folder. Returns the folder's real location. */

@@ -3,7 +3,7 @@ import { button, el } from './dom.ts'
 import { modelPicker, type Choice } from './menus.ts'
 import { MUSE, QWEN } from './models.ts'
 import { folders } from './sessions.ts'
-import { tidyFolder, tooWide } from './text.ts'
+import { tidyFolder, tooWide, WIDE } from './text.ts'
 import type { Session } from './types.ts'
 
 const RECENT = 'recent-folders'
@@ -42,7 +42,7 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
   typed.placeholder = '~/path/to/folder, then Return'
   typed.setAttribute('aria-label', 'Folder path')
   typed.hidden = true
-  const wide = el('p', 'warn', 'This is your whole home folder, or more. The model could read everything in it without asking. A smaller folder is safer.')
+  const wide = el('p', 'warn', WIDE)
 
   function choose(dir: string | null) {
     folder = dir
@@ -127,7 +127,7 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
     failed: (first, why) => put(text.value.trim() ? `${first}\n${text.value}` : first, why),
     used(dir) {
       recent = [dir, ...recent.filter(d => d !== dir)].slice(0, MOST)
-      folder = dir
+      // Not the choice on the page: the person may already be choosing for the next session.
       localStorage.setItem(RECENT, JSON.stringify(recent))
       draw()
     },

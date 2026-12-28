@@ -53,6 +53,9 @@ test('a session is named after its first message', () => {
   assert.equal(titleOf('  Fix the\n login bug?! '), 'Fix the login bug')
   assert.equal(titleOf('a b c d e f g h i j k l m n'), 'a b c d e f g h i j k l')
   assert.equal(titleOf('x'.repeat(5000)).length, 120)
+  assert.equal(titleOf(' ??? '), '???')
+  const cut = titleOf('x'.repeat(119) + '😀😀')
+  assert.equal(cut, 'x'.repeat(119) + '😀', 'never half a character')
 })
 
 test('a chat that got a new folder can no longer undo in the old one', () => {

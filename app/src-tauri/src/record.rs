@@ -15,7 +15,7 @@ pub struct Record {
     pub point: Point,
     /// What the reply changed, compared with the point.
     pub changes: Vec<Change>,
-    /// When the reply ended, in nanoseconds since 1970.
+    /// When the reply ended, in nanoseconds since 1970. 0 when it was cut off, so nobody knows.
     pub ended: u64,
     pub undone: bool,
     /// Files changed back, or brought back again, that the model has not been told about.
@@ -40,10 +40,29 @@ impl Record {
         Record { turn, point, changes, ended: now(), undone: false, tell: None }
     }
 
+    /// Saved before the first change, in case the reply never gets to its end.
+    pub fn unfinished(turn: String, point: Point) -> Record {
+        Record { ended: 0, ..Record::new(turn, point, vec![]) }
+    }
+
     /// None when there is nothing left that could be undone.
     pub fn load(data: &Path, session: &str) -> Option<Record> {
-        let record: Record = serde_json::from_slice(&fs::read(file(data, session)?).ok()?).ok()?;
-        record.point.copy.is_dir().then_some(record)
+        let mut record: Record = serde_json::from_slice(&fs::read(file(data, session)?).ok()?).ok()?;
+        if !record.point.copy.is_dir() {
+            return None;
+        }
+        if record.changes.is_empty() {
+            // The reply was cut off. What is different now is the best guess, and stays so from here on.
+            record.changes = undo::changes(&record.point).ok()?;
+            for change in &mut record.changes {
+                change.later = true;
+            }
+            if record.changes.is_empty() {
+                return None;
+            }
+            let _ = record.save(data, session);
+        }
+        Some(record)
     }
 
     pub fn save(&self, data: &Path, session: &str) -> io::Result<()> {
@@ -62,11 +81,14 @@ impl Record {
 
     /// What an undo would change back right now. Leaves out files that this reply did not touch.
     pub fn list(&self) -> Result<Vec<Change>, String> {
+        if !self.point.copy.is_dir() {
+            return Err("The copy for this undo is no longer kept. Only the last 10 changed replies can be undone.".into());
+        }
         let known = |path: &str| self.changes.iter().find(|c| c.path == path);
         let mut out = vec![];
         for mut change in undo::changes(&self.point)? {
             let Some(old) = known(&change.path) else { continue };
-            change.later = old.kind != change.kind || (change.kind != ChangeKind::Deleted && self.touched(&change.path));
+            change.later = self.ended == 0 || old.kind != change.kind || (change.kind != ChangeKind::Deleted && self.touched(&change.path));
             out.push(change);
         }
         Ok(out)

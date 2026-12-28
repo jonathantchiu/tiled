@@ -112,12 +112,25 @@ impl App {
 
     /// An opened chat. If its engine has stopped, it goes on with a new one.
     async fn chat(&self, handle: &AppHandle, session: &str) -> Outcome<Arc<Chat>> {
-        let _one = self.opening.lock().await;
+        let one = self.opening.lock().await;
+        self.chat_alone(&one, handle, session).await
+    }
+
+    /// The same, for a caller that needs the lock a little longer.
+    async fn chat_alone(&self, _one: &tokio::sync::MutexGuard<'_, ()>, handle: &AppHandle, session: &str) -> Outcome<Arc<Chat>> {
         let chat = self.chats.get(session).ok_or_else(|| failed("This chat is not open."))?;
         if chat.runs_on(&self.api().await.map_err(failed)?) {
             return Ok(chat);
         }
         Ok(self.open(handle, session).await?.0)
+    }
+
+    /// Gets a chat ready for work, and the model it needs. The lock keeps a change of the model from falling in between.
+    async fn claim(&self, handle: &AppHandle, session: &str, shorten: bool) -> Outcome<(Arc<Chat>, String, watch::Receiver<u64>)> {
+        let stops = self.chats.stops(session).ok_or_else(|| failed("This chat is not open."))?;
+        let one = self.opening.lock().await;
+        let chat = self.chat_alone(&one, handle, session).await?;
+        Ok((chat, self.chats.claim(session, shorten)?, stops))
     }
 
     /// Stops every reply and forgets the chats. Waits a moment, so that half-written text is saved.
@@ -158,7 +171,7 @@ pub struct Hello {
 
 /// Called first by every newly loaded page. It knows of no chats, so none may go on unseen.
 #[tauri::command]
-pub async fn hello(app: State<'_, App>, current: State<'_, CurrentTheme>) -> Result<Hello, ()> {
+pub async fn hello(app: State<'_, App>, current: State<'_, CurrentTheme>) -> Outcome<Hello> {
     app.leave_all().await;
     let (theme, theme_error) = current.0.lock().unwrap().clone();
     Ok(Hello { theme, theme_error, home: app.paths.home.clone() })
@@ -212,11 +225,7 @@ pub async fn open(handle: AppHandle, app: State<'_, App>, session: String) -> Ou
 /// Makes sure the chat's model is loaded, then sends. False when it was stopped first.
 #[tauri::command]
 pub async fn send(handle: AppHandle, app: State<'_, App>, session: String, text: String, anyway: bool) -> Outcome<bool> {
-    let not_open = || failed("This chat is not open.");
-    let mut stops = app.chats.stops(&session).ok_or_else(not_open)?;
-    let chat = app.chat(&handle, &session).await?;
-    let model = app.chats.model(&session).ok_or_else(not_open)?;
-    app.chats.claim(&session, false)?;
+    let (chat, model, mut stops) = app.claim(&handle, &session, false).await?;
     let sent = match app.load(&mut stops, model, anyway).await {
         Ok(true) => chat.send(&text).await.map(|()| true).map_err(refused),
         other => other,
@@ -253,7 +262,8 @@ pub async fn stop(app: State<'_, App>, session: String) -> Outcome<()> {
 
 #[tauri::command]
 pub async fn set_model(handle: AppHandle, app: State<'_, App>, session: String, model: String, level: Level) -> Outcome<()> {
-    let chat = app.chat(&handle, &session).await?;
+    let one = app.opening.lock().await;
+    let chat = app.chat_alone(&one, &handle, &session).await?;
     if app.chats.is_working(&session) {
         return Err(failed("Wait until the reply is finished, or stop it."));
     }
@@ -262,16 +272,15 @@ pub async fn set_model(handle: AppHandle, app: State<'_, App>, session: String, 
     Ok(())
 }
 
+/// False when it was stopped before it began.
 #[tauri::command]
-pub async fn shorten(handle: AppHandle, app: State<'_, App>, session: String) -> Outcome<()> {
-    let chat = app.chat(&handle, &session).await?;
-    let model = app.chats.model(&session).unwrap_or_default();
-    app.chats.claim(&session, true)?;
-    let begun = match app.models.load(&model, true).await {
-        Ok(()) => chat.shorten().await.map_err(failed),
-        Err(e) => Err(e),
+pub async fn shorten(handle: AppHandle, app: State<'_, App>, session: String) -> Outcome<bool> {
+    let (chat, model, mut stops) = app.claim(&handle, &session, true).await?;
+    let begun = match app.load(&mut stops, model, true).await {
+        Ok(true) => chat.shorten().await.map(|()| true).map_err(failed),
+        other => other,
     };
-    if begun.is_err() {
+    if !matches!(begun, Ok(true)) {
         app.chats.release(&session);
     }
     begun
@@ -279,12 +288,12 @@ pub async fn shorten(handle: AppHandle, app: State<'_, App>, session: String) ->
 
 #[tauri::command]
 pub async fn undo_list(handle: AppHandle, app: State<'_, App>, session: String) -> Outcome<Vec<Change>> {
-    app.chat(&handle, &session).await?.undo_list().await.map_err(failed)
+    app.chat(&handle, &session).await?.undo_list().await.map_err(refused)
 }
 
 #[tauri::command]
 pub async fn undo(handle: AppHandle, app: State<'_, App>, session: String, expected: Vec<Change>) -> Outcome<()> {
-    app.chat(&handle, &session).await?.undo(expected).await.map_err(failed)
+    app.chat(&handle, &session).await?.undo(expected).await.map_err(refused)
 }
 
 /// Lets a chat go on in the folder the person chose, after its own was moved or deleted.

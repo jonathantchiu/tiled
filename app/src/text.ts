@@ -23,6 +23,8 @@ export function tooWide(path: string, home: string): boolean {
   return end(home).startsWith(end(tidyFolder(path, home)))
 }
 
+export const WIDE = 'This is your whole home folder, or more. The model could read everything in it without asking. A smaller folder is safer.'
+
 export interface PatchLine {
   kind: 'old' | 'new' | 'same' | 'place'
   text: string
@@ -44,7 +46,7 @@ export function changeRows(changes: Change[]): { kind: Change['kind']; text: str
   const top = (c: Change) => (c.path.includes('/') ? c.path.slice(0, c.path.indexOf('/')) : '')
   const added = new Map<string, Change[]>()
   for (const c of rest) if (c.kind === 'added') added.set(top(c), [...(added.get(top(c)) ?? []), c])
-  const later = (changes: Change[]) => (changes.some(c => c.later) ? ', changed again since' : '')
+  const later = (changes: Change[]) => (changes.some(c => c.later) ? ', maybe changed again since' : '')
   const one = (c: Change) => ({ kind: c.kind, text: c.path + later([c]) })
   return [
     ...rest.filter(c => c.kind !== 'added').map(one),

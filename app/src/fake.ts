@@ -135,7 +135,7 @@ export const fake: Bridge = {
     return location.hash === '#empty' ? [] : all.map(({ id, title, dir, used }) => ({ id, title, dir, used }))
   },
   async start(s) {
-    await wait(200)
+    await wait(location.hash === '#slow' ? 1500 : 200)
     if (s.dir?.includes('missing')) problem({ kind: 'failed', info: `${s.dir}: No such file or directory` })
     const chat = make('ses_new' + ++n, s.title, s.dir, Date.now(), s.model)
     all.push(chat)
@@ -166,7 +166,13 @@ export const fake: Bridge = {
     void script(chat, text)
     return true
   },
-  answer: async (session, _, a) => get(session).answered(a),
+  async answer(session, _, a) {
+    if (location.hash === '#slow') {
+      await wait(1500)
+      problem({ kind: 'failed', info: 'The model could not be loaded.' })
+    }
+    get(session).answered(a)
+  },
   async stop(session) {
     const chat = get(session)
     chat.turn++
@@ -175,8 +181,12 @@ export const fake: Bridge = {
   },
   setModel: async (session, model) => void (get(session).model = model),
   async shorten(session) {
-    await wait(100)
+    const chat = get(session)
+    const mine = ++chat.turn
+    await wait(1000)
+    if (mine !== chat.turn) return false
     setTimeout(() => tell(session, { type: 'shortened' }), 1500)
+    return true
   },
   undoList: async session => (get(session).undone ? [changes[0]!] : changes),
   undo: async session => void (get(session).undone = !get(session).undone),
@@ -185,7 +195,7 @@ export const fake: Bridge = {
     Object.assign(get(session), { dir, blocked: null })
     return dir
   },
-  pickFolder: async () => '/Users/me/code/site',
+  pickFolder: async () => (location.hash === '#wide' ? '/Users/me' : '/Users/me/code/site'),
   openLink: async url => console.log('open', url),
   memory: async () => ({ freePercent: 34, swapUsedMb: 2100 }),
   onEvent: run => void (tell = run),

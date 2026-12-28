@@ -33,4 +33,8 @@ export const dot = (state: ChatState): Dot => (state.entries.some(e => e.kind ==
 export const strongest = (dots: Dot[]): Dot => (dots.includes('ask') ? 'ask' : dots.includes('busy') ? 'busy' : null)
 
 /** What a new session is called: the start of its first message. */
-export const titleOf = (text: string) => text.trim().replace(/[.?!]+$/, '').split(/\s+/).slice(0, 12).join(' ').slice(0, 120)
+export function titleOf(text: string): string {
+  const words = text.trim()
+  const start = (words.replace(/[.?!]+$/, '') || words).split(/\s+/).slice(0, 12).join(' ')
+  return [...start].slice(0, 120).join('') // whole characters, because half of one cannot be saved
+}

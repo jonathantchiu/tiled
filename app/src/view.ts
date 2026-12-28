@@ -7,6 +7,7 @@ import { dot, titleOf } from './sessions.ts'
 import { sidebar } from './sidebar.ts'
 import { startPage } from './start.ts'
 import { explain, problemOf } from './state.ts'
+import { tooWide } from './text.ts'
 import type { Session } from './types.ts'
 
 export function page(root: HTMLElement, bridge: Bridge, hello: Hello): void {
@@ -94,6 +95,7 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello): void {
   }
   const frame: Frame = {
     bridge, say, short,
+    wide: dir => tooWide(dir, home),
     title: session => sessions.find(s => s.id === session)?.title,
     changed: redraw,
     sent: session => update(session, { used: Date.now() }),
@@ -142,7 +144,7 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello): void {
       redraw()
     } catch (e) {
       const why = explain(problemOf(e), choice.model.name).text
-      start.failed(text, why)
+      start.failed([text, chat.draft()].filter(t => t.trim()).join('\n'), why)
       if (pane === chat) show(null)
       else say(why)
       return

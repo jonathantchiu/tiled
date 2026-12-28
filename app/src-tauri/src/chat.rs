@@ -179,7 +179,12 @@ impl Chat {
             _ => None,
         };
         let messages = api.history(session).await?;
-        let record = Record::load(&shared.data, session).filter(|r| r.point.dir == dir && blocked.is_none());
+        let record = if blocked.is_none() {
+            let (data, id) = (shared.data.clone(), session.to_string());
+            blocking(move || Record::load(&data, &id)).await?.filter(|r| r.point.dir == dir)
+        } else {
+            None
+        };
         let opened = Opened {
             dir: folder.clone(),
             model: info.model,
@@ -314,6 +319,8 @@ struct Turn {
     /// Requests seen before their tool call, with the number of looks so far.
     waiting: HashMap<String, u32>,
     copy: Option<Point>,
+    /// Requests that were shown with the warning about another chat in this folder.
+    warned: HashSet<String>,
     no_undo: bool,
     stopped: bool,
     denied: bool,
@@ -355,6 +362,7 @@ struct Task {
 }
 
 const MOVED: &str = "The chat was moved to another folder, so it was stopped. Start a new session.";
+const BOTH: &str = "Another chat is changing files in this folder. Undo may cover both.";
 /// The page offers to choose the folder again when it sees this.
 pub const NO_FOLDER: &str = "The folder of this chat was moved or deleted.";
 
@@ -571,7 +579,14 @@ impl Task {
         if let Some(copy) = self.turn.copy.take() {
             let point = copy.clone();
             match blocking(move || undo::changes(&point)).await.and_then(|c| c) {
-                Ok(changes) if changes.is_empty() => undo::discard(&copy),
+                Ok(changes) if changes.is_empty() => {
+                    // The undo from before is still good.
+                    match &self.record {
+                        Some(_) => self.save_record(),
+                        None => Record::forget(&self.shared.data, &self.session),
+                    }
+                    undo::discard(&copy);
+                }
                 Ok(changes) => {
                     self.record = Some(Record::new(self.message.clone(), copy, changes.clone()));
                     self.save_record();
@@ -889,8 +904,8 @@ impl Task {
         let mut ask = ask::describe(&self.dir, &p, self.turn.tools.get(&source).map(|t| &t.input));
         let shared = policy::changes_files(&p) && self.shared.folders.others_change(&self.session, &self.dir);
         if shared {
-            let both = "Another chat is changing files in this folder. Undo may cover both.";
-            ask.warning = Some(ask.warning.map_or(both.into(), |w| format!("{w} {both}")));
+            self.turn.warned.insert(p.id.clone());
+            ask.warning = Some(ask.warning.map_or(BOTH.into(), |w| format!("{w} {BOTH}")));
         }
         if self.allow_edits && !shared && ask.can_allow_edits && self.ready_to_undo().await.is_ok() {
             self.shared.folders.changes(&self.session);
@@ -932,6 +947,8 @@ impl Task {
         });
         match made.await.and_then(|r| r) {
             Ok(point) => {
+                // If the app ends before the reply does, this is what is left to undo it.
+                let _ = Record::unfinished(self.message.clone(), point.clone()).save(&self.shared.data, &self.session);
                 self.turn.copy = Some(point);
                 Ok(())
             }
@@ -955,6 +972,10 @@ impl Task {
         } else {
             if !self.at_home().await? {
                 return Err(MOVED.into());
+            }
+            // The other chat may have started after this request was shown.
+            if policy::changes_files(&p) && self.shared.folders.others_change(&self.session, &self.dir) && self.turn.warned.insert(id.into()) {
+                return Err(format!("{BOTH} Allow again to go ahead."));
             }
             // Only the first failure stops here: the person must know before allowing it without undo.
             if policy::changes_files(&p) && !self.turn.no_undo
@@ -983,6 +1004,9 @@ impl Task {
 
     async fn undo_list(&mut self) -> Result<Vec<Change>, String> {
         let record = self.record.clone().ok_or("There is nothing to undo.")?;
+        if !in_place(&self.dir) {
+            return Err(NO_FOLDER.into());
+        }
         blocking(move || record.list()).await?
     }
 
@@ -990,12 +1014,18 @@ impl Task {
         if self.running {
             return Err("Wait until the reply is finished, or stop it.".into());
         }
-        if self.shared.folders.others_work(&self.session, &self.dir) {
+        let record = self.record.clone().ok_or("There is nothing to undo.")?;
+        if !in_place(&self.dir) {
+            return Err(NO_FOLDER.into());
+        }
+        // Meanwhile a chat that wants to change files here gets a warning.
+        if !self.shared.folders.start_undo(&self.session, &self.dir) {
             return Err("Another chat is working in this folder. Wait until it is finished, or stop it.".into());
         }
-        let record = self.record.clone().ok_or("There is nothing to undo.")?;
         let store = self.store();
-        self.record = Some(blocking(move || record.restore(&expected, &store)).await??);
+        let restored = blocking(move || record.restore(&expected, &store)).await.and_then(|r| r);
+        self.shared.folders.done(&self.session);
+        self.record = Some(restored?);
         self.save_record();
         Ok(())
     }

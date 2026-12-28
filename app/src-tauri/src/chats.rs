@@ -30,6 +30,15 @@ impl Folders {
     pub fn working(&self, session: &str, dir: &Path) {
         self.0.lock().unwrap().insert(session.into(), Work { dir: dir.into(), changes: false });
     }
+    /// Keeps the folder for an undo until `done`. False when another chat works there.
+    pub fn start_undo(&self, session: &str, dir: &Path) -> bool {
+        let mut all = self.0.lock().unwrap();
+        if all.iter().any(|(other, work)| other != session && overlap(&work.dir, dir)) {
+            return false;
+        }
+        all.insert(session.into(), Work { dir: dir.into(), changes: true });
+        true
+    }
     pub fn changes(&self, session: &str) {
         if let Some(work) = self.0.lock().unwrap().get_mut(session) {
             work.changes = true;
@@ -38,16 +47,9 @@ impl Folders {
     pub fn done(&self, session: &str) {
         self.0.lock().unwrap().remove(session);
     }
-    fn others(&self, session: &str, dir: &Path, fits: impl Fn(&Work) -> bool) -> bool {
-        self.0.lock().unwrap().iter().any(|(other, work)| other != session && overlap(&work.dir, dir) && fits(work))
-    }
-    /// Another reply is running in this folder, or in one inside or around it.
-    pub fn others_work(&self, session: &str, dir: &Path) -> bool {
-        self.others(session, dir, |_| true)
-    }
-    /// The same, for a reply that was already allowed to change something.
+    /// Another chat was allowed to change something in this folder, or in one inside or around it, and is not finished.
     pub fn others_change(&self, session: &str, dir: &Path) -> bool {
-        self.others(session, dir, |work| work.changes)
+        self.0.lock().unwrap().iter().any(|(other, work)| other != session && work.changes && overlap(&work.dir, dir))
     }
 }
 
@@ -151,8 +153,8 @@ impl<T: Clone> Chats<T> {
         self.with(session, |open| open.model = model);
     }
 
-    /// Marks a chat as working. Only one model fits in memory, so all working chats must use the same one.
-    pub fn claim(&self, session: &str, shorten: bool) -> Result<(), ModelError> {
+    /// Marks a chat as working and returns the model it needs. Only one model fits in memory, so all working chats must use the same one.
+    pub fn claim(&self, session: &str, shorten: bool) -> Result<String, ModelError> {
         let failed = |why: &str| Err(ModelError::Failed(why.into()));
         let mut inner = self.0.lock().unwrap();
         let Some(this) = inner.open.get(session) else { return failed("This chat is not open.") };
@@ -167,8 +169,9 @@ impl<T: Clone> Chats<T> {
             return failed("Three chats are already working. Wait for one, or stop it.");
         }
         let doing = if shorten { Doing::Shortening } else { Doing::Replying };
-        inner.open.get_mut(session).unwrap().doing = doing;
-        Ok(())
+        let this = inner.open.get_mut(session).unwrap();
+        this.doing = doing;
+        Ok(this.model.clone())
     }
 
     /// The work did not start after all.
@@ -330,10 +333,28 @@ mod tests {
         for (dir, both) in [("/a/site", true), ("/a", true), ("/a/site/src", true), ("/a/site2", false), ("/b", false)] {
             assert_eq!(folders.others_change("ses_1", Path::new(dir)), both, "{dir}");
         }
-        assert!(!folders.others_work("ses_0", Path::new("/a/site")), "itself does not count");
+        assert!(!folders.others_change("ses_0", Path::new("/a/site")), "itself does not count");
         folders.working("ses_0", Path::new("/a/site"));
-        assert!(!folders.others_change("ses_1", Path::new("/a")) && folders.others_work("ses_1", Path::new("/a")));
+        assert!(!folders.others_change("ses_1", Path::new("/a")), "a new reply has changed nothing yet");
+    }
+
+    #[test]
+    fn an_undo_and_a_reply_know_about_each_other() {
+        let (folders, dir) = (Folders::default(), Path::new("/a/site"));
+        assert!(folders.start_undo("ses_0", dir));
+        assert!(folders.others_change("ses_1", Path::new("/a")), "the other chat must warn");
+        assert!(!folders.start_undo("ses_1", dir));
         folders.done("ses_0");
-        assert!(!folders.others_work("ses_1", Path::new("/a")));
+        folders.working("ses_1", dir);
+        assert!(!folders.start_undo("ses_0", dir));
+        folders.done("ses_1");
+        assert!(folders.start_undo("ses_0", dir));
+    }
+
+    #[test]
+    fn a_claim_names_the_model_to_load() {
+        let (chats, _) = chats(&[MUSE]);
+        chats.set_model("ses_0", QWEN.into());
+        assert_eq!(chats.claim("ses_0", false), Ok(QWEN.into()));
     }
 }

@@ -931,3 +931,76 @@ async fn two_chats_changing_one_folder_are_warned_about() {
     s.fake.edit("p3", "a.txt");
     assert_eq!(s.replied(2).await[1].body["decision"], "once");
 }
+
+#[tokio::test]
+async fn a_warning_that_comes_after_the_box_was_drawn_needs_a_second_yes() {
+    let mut s = setup().await;
+    let (fake, other, mut events) = neighbor(&s).await;
+    s.chat.send("hi").await.unwrap();
+    other.send("work").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    fake.edit("q1", "b.txt");
+    assert_eq!(s.asked("p1").await.warning, None);
+    while !matches!(events.recv().await.unwrap(), E::Ask { .. }) {}
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    let why = other.answer("q1", Answer::Allow).await.unwrap_err();
+    assert!(why.contains("Another chat is changing files") && why.contains("Allow again"), "{why}");
+    assert!(fake.state.lock().unwrap().replies.is_empty(), "nothing may run yet");
+    other.answer("q1", Answer::Allow).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reply_that_was_cut_off_can_be_undone() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    fs::write(s.dir.join("a.txt"), "blue").unwrap();
+    // Leaving in the middle writes nothing more, just like a crash.
+    for _ in 0..2 {
+        let o = s.reopen().await;
+        let Some(Past::Undo { changes, undone: false }) = o.past.last() else { panic!("{:?}", o.past) };
+        assert_eq!((changes.len(), changes[0].path.as_str(), changes[0].later), (1, "a.txt", true));
+        // Made after the crash, so it is not part of the reply.
+        fs::write(s.dir.join("mine.txt"), "mine").unwrap();
+    }
+    s.chat.undo(s.chat.undo_list().await.unwrap()).await.unwrap();
+    assert_eq!(fs::read_to_string(s.dir.join("a.txt")).unwrap(), "red");
+    assert!(s.dir.join("mine.txt").exists());
+}
+
+#[tokio::test]
+async fn a_reply_without_changes_keeps_the_undo_before_it() {
+    let mut s = setup().await;
+    s.change().await;
+    s.chat.send("more").await.unwrap();
+    s.fake.edit("p2", "a.txt");
+    s.asked("p2").await;
+    s.chat.answer("p2", Answer::Allow).await.unwrap();
+    s.fake.finish();
+    s.ended().await;
+    let o = s.reopen().await;
+    assert!(matches!(o.past.last(), Some(Past::Undo { changes, .. }) if changes == &[Change::new("a.txt", ChangeKind::Changed)]), "{:?}", o.past);
+}
+
+#[tokio::test]
+async fn undo_stays_out_of_a_folder_that_became_a_shortcut() {
+    let mut s = setup().await;
+    s.change().await;
+    let list = s.chat.undo_list().await.unwrap();
+    let elsewhere = s.dir.with_file_name("elsewhere");
+    fs::rename(&s.dir, &elsewhere).unwrap();
+    symlink(&elsewhere, &s.dir).unwrap();
+    assert_eq!(s.chat.undo_list().await.unwrap_err(), app_lib::chat::NO_FOLDER);
+    assert_eq!(s.chat.undo(list).await.unwrap_err(), app_lib::chat::NO_FOLDER);
+    assert_eq!(fs::read_to_string(elsewhere.join("a.txt")).unwrap(), "blue");
+}
+
+#[tokio::test]
+async fn an_undo_whose_copy_was_cleaned_up_says_so() {
+    let mut s = setup().await;
+    s.change().await;
+    fs::remove_dir_all(&s.store).unwrap();
+    assert!(s.chat.undo_list().await.unwrap_err().contains("no longer kept"));
+}
