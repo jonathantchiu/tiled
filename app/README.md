@@ -13,6 +13,8 @@ It needs LM Studio with these two models downloaded:
 - When the model wants to change a file or run a command, a box shows exactly what. Press `y` to allow or `n` to deny. The keys work only while the message box is empty.
 - **Read a command before you allow it.** A command runs with your full access and can reach files outside the folder. Undo covers only the chosen folder.
 - After a reply that changed files, `undo` shows what will change back before it does anything.
+- A command that takes longer than 2 minutes goes on in the background. The chat stays busy until it ends. Stopping, denying another request or leaving the chat ends the command too.
+- The Mac does not fall asleep by itself while the model works. It can while a request waits for your answer, or when you close the lid.
 - Chats are not saved. They end when you start a new session or quit.
 
 ## Changing the look

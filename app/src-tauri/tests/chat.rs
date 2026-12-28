@@ -702,3 +702,19 @@ async fn nothing_is_allowed_after_leaving() {
     assert_eq!(s.fake.requests("/interrupt").len(), 1);
     assert_eq!(s.fake.requests("/j1/cancel").len(), 1);
 }
+
+#[tokio::test]
+async fn steps_cut_off_before_they_ran_are_not_repeated_failures() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    // The reply broke off while the model was still writing three steps.
+    for id in ["t1", "t2", "t3"] {
+        s.fake.event("session.tool.input.started", json!({ "id": id, "name": "read" }));
+        s.fake.event("session.tool.failed", json!({ "id": id, "error": { "message": "Timed out" } }));
+    }
+    s.fake.event("session.step.started", json!({ "assistantMessageID": "m2" }));
+    s.fake.text("m2", "Again.");
+    s.fake.finish();
+    let (seen, outcome, _) = s.ended().await;
+    assert_eq!((outcome, texts(&seen).as_str()), (Outcome::Done, "Again."));
+}

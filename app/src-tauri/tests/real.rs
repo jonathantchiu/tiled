@@ -84,6 +84,16 @@ async fn answer(mut socket: TcpStream, script: Arc<Mutex<Script>>) {
     let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{text}").as_bytes()).await;
 }
 
+impl Drop for World {
+    /// A failing test must not leave its engine running.
+    fn drop(&mut self) {
+        let file = app_lib::engine::running_file(&self.base.join("data"));
+        if let Some(running) = fs::read(file).ok().and_then(|b| serde_json::from_slice::<app_lib::engine::Running>(&b).ok()) {
+            let _ = Command::new("/bin/kill").args(["--", &format!("-{}", running.engine.pid)]).status();
+        }
+    }
+}
+
 /// `repository` puts the chat's folder and its neighbor in one git repository.
 async fn world(repository: bool, steps: Vec<Value>) -> World {
     let temp = tempfile::tempdir().unwrap();
@@ -167,7 +177,6 @@ async fn the_model_gets_exactly_these_tools() {
     let mut tools = w.script.lock().unwrap().tools[0].clone();
     tools.sort();
     assert_eq!(tools, ["edit", "glob", "grep", "read", "shell", "webfetch", "websearch", "write"]);
-    w.engine.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -188,8 +197,7 @@ async fn the_model_cannot_move_the_chat_to_another_folder() {
         assert!(text.contains("precious"), "{text}");
         assert_eq!(w.read("project/new.txt"), "x");
         assert!(!w.base.join("other/new.txt").exists());
-        w.engine.stop().await;
-    }
+        }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -211,7 +219,6 @@ async fn a_command_in_the_background_belongs_to_the_turn() {
     assert_eq!(list.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["a.txt", "made.txt"]);
     w.chat.undo(list).await.unwrap();
     assert_eq!(w.read("project/a.txt"), "precious");
-    w.engine.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -238,7 +245,6 @@ async fn stop_ends_a_command_in_the_background() {
     assert_eq!(w.read("project/a.txt"), "precious", "the command went on after stop");
     assert!(w.events.try_recv().is_err(), "something happened after stop");
     assert!(w.api.jobs(w.chat.session()).await.unwrap().is_empty());
-    w.engine.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -253,5 +259,4 @@ async fn a_chat_that_was_moved_anyway_allows_nothing() {
     assert_eq!(t.outcome, Outcome::Failed);
     assert!(!shown(&t.seen).contains("outside"), "{:#?}", t.seen);
     assert!(w.dir.exists());
-    w.engine.stop().await;
 }

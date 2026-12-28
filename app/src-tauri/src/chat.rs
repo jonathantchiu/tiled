@@ -668,7 +668,8 @@ impl Task {
     }
 
     async fn count_failure(&mut self, id: &str, error: String) {
-        let step = self.turn.tools.get(id).map_or(String::new(), |t| format!("{} {}", t.name, t.input));
+        // A step that never ran was cut off with the reply. The engine tries that again by itself.
+        let Some(step) = self.turn.tools.get(id).filter(|t| t.started).map(|t| format!("{} {}", t.name, t.input)) else { return };
         let count = match self.turn.last_failed.take() {
             Some((last, count)) if last == step => count + 1,
             _ => 1,

@@ -10,7 +10,7 @@ use crate::{
 use serde::Serialize;
 use std::{
     path::PathBuf,
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering::SeqCst},
@@ -77,6 +77,38 @@ async fn unless_stopped<T>(stops: &mut watch::Receiver<u64>, work: impl Future<O
     (!stops.has_changed().unwrap_or(true)).then_some(done)
 }
 
+/// Keeps the Mac awake while the model works, but not while it waits for the person.
+/// Sleep would cut off the reply. The screen may still turn off.
+#[derive(Default)]
+struct Awake(Mutex<Option<Child>>);
+
+impl Awake {
+    fn follow(&self, event: &ChatEvent) {
+        match event {
+            ChatEvent::Reading | ChatEvent::Answered { .. } | ChatEvent::Background { .. } => {
+                let mut kept = self.0.lock().unwrap();
+                if kept.is_none() {
+                    // It also ends by itself when this app is gone.
+                    let app = std::process::id().to_string();
+                    *kept = Command::new("/usr/bin/caffeinate").args(["-i", "-w", &app]).stdin(Stdio::null()).spawn().ok();
+                }
+            }
+            ChatEvent::Ask { .. } | ChatEvent::Ended { .. } => self.release(),
+            _ => {}
+        }
+    }
+    fn release(&self) {
+        if let Some(mut child) = self.0.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    #[cfg(test)]
+    fn pid(&self) -> Option<u32> {
+        self.0.lock().unwrap().as_ref().map(Child::id)
+    }
+}
+
 const IDLE: u8 = 0;
 const REPLYING: u8 = 1;
 const SHORTENING: u8 = 2;
@@ -87,6 +119,7 @@ pub struct App {
     engine: tokio::sync::Mutex<Option<Engine>>,
     current: Slot<Current>,
     activity: AtomicU8,
+    awake: Awake,
     /// Grows with every stop, to give up on a message or an answer that waits for its model.
     stops: watch::Sender<u64>,
 }
@@ -105,6 +138,7 @@ impl App {
             engine: Default::default(),
             current: Default::default(),
             activity: Default::default(),
+            awake: Default::default(),
             stops: watch::channel(0).0,
         }
     }
@@ -139,6 +173,7 @@ impl App {
         let (number, old) = self.current.clear();
         self.stops.send_modify(|n| *n += 1);
         self.activity.store(IDLE, SeqCst);
+        self.awake.release();
         if let Some(old) = old {
             old.chat.leave(); // an answer that waits for its model may still hold it
         }
@@ -191,6 +226,7 @@ pub async fn start(handle: AppHandle, app: State<'_, App>, start: Start) -> Outc
             if app.current.number() != number {
                 break;
             }
+            app.awake.follow(&event);
             match event {
                 // The engine can also go on by itself after a turn has ended.
                 ChatEvent::Reading => app.activity.store(REPLYING, SeqCst),
@@ -353,5 +389,21 @@ mod tests {
         stops.borrow_and_update();
         stop.send_modify(|n| *n += 1);
         assert_eq!(unless_stopped(&mut stops, std::future::pending::<u8>()).await, None);
+    }
+
+    #[test]
+    fn the_mac_stays_awake_only_while_the_model_works() {
+        let awake = Awake::default();
+        let ask = || ChatEvent::Answered { id: "p".into(), allowed: true };
+        awake.follow(&ChatEvent::Reading);
+        let pid = awake.pid().unwrap();
+        awake.follow(&ask());
+        assert_eq!(awake.pid(), Some(pid), "one is enough");
+        std::thread::sleep(Duration::from_millis(300));
+        let kept = Command::new("/usr/bin/pmset").args(["-g", "assertions"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&kept.stdout).contains(&format!("pid {pid}(caffeinate)")));
+        awake.follow(&ChatEvent::Ended { outcome: crate::chat::Outcome::Done, error: None });
+        assert_eq!(awake.pid(), None);
+        assert!(crate::engine::identify(pid as i32).is_none(), "still running");
     }
 }
