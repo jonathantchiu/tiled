@@ -3,6 +3,7 @@ pub mod engine;
 pub mod models;
 pub mod policy;
 pub mod theme;
+pub mod undo;
 
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
