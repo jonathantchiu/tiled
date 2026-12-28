@@ -1,0 +1,6 @@
+.superpowers/
+node_modules/
+engine-test/home/
+engine-test/tmp/
+engine-test/work/
+.DS_Store

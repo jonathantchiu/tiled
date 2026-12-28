@@ -1,0 +1,792 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tiled, three-way split</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&family=Sometype+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+button,input{font:inherit;color:inherit;background:none;border:0}
+button{cursor:pointer;text-align:left}
+body{background:#dfe2e4;color:#1d2226;font:500 15px/1.45 "Hanken Grotesk","Avenir Next",sans-serif}
+.page{padding:18px 24px 32px;max-width:1700px;margin:0 auto}
+.page>*{max-width:100%}
+:focus-visible{outline:3px solid #2f6fdb;outline-offset:2px}
+
+.controls{display:flex;flex-wrap:wrap;gap:12px 28px;align-items:center;margin-bottom:16px}
+.presets{display:flex;flex-wrap:wrap;gap:6px}
+.presets button{display:flex;align-items:center;gap:9px;padding:7px 13px 7px 8px;border-radius:8px;background:#cfd4d7;font-weight:600;white-space:nowrap}
+.presets button[aria-pressed=true]{background:#fff;box-shadow:0 0 0 2px #1d2226}
+.sw{display:flex;border-radius:5px;overflow:hidden}.sw i{width:13px;height:24px}
+.tune{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center}
+.tune label{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.tune input[type=color]{width:34px;height:28px;border-radius:6px;cursor:pointer;padding:0}
+.tune input[type=color]::-webkit-color-swatch-wrapper{padding:0}
+.tune input[type=color]::-webkit-color-swatch{border:1px solid rgba(0,0,0,.35);border-radius:6px}
+.tune input[type=range]{width:90px;accent-color:#1d2226}
+#copy{background:#1d2226;color:#fff;border-radius:8px;padding:8px 14px;font-weight:600;white-space:nowrap}
+
+.scroll{overflow-x:auto}
+.frame{position:relative;width:min(100%,calc((100vh - 190px)*1.6));min-width:820px;aspect-ratio:16/10;margin:0 auto;overflow:hidden;border-radius:10px}
+.board{--sel:color-mix(in srgb,var(--pane),var(--text) 12%);--line:color-mix(in srgb,var(--pane),var(--text) 24%);--dim:color-mix(in srgb,var(--text),var(--pane) 32%);
+  position:absolute;left:0;top:0;width:1440px;height:900px;transform-origin:0 0;overflow:hidden;background:var(--bg);color:var(--text);font:500 17px/1.55 "Sometype Mono",Menlo,monospace;user-select:none;-webkit-user-select:none}
+.board :focus-visible{outline-color:var(--link)}
+.wall{position:absolute;inset:0;stroke:color-mix(in srgb,var(--bg),var(--text) 11%)}
+.bar{position:absolute;left:var(--gap);right:var(--gap);top:12px;height:42px;display:flex;justify-content:flex-end}
+.chip{background:var(--pane);padding:0 16px;display:flex;gap:18px;align-items:center;border-radius:var(--rad);white-space:nowrap}
+.app{position:absolute;left:var(--gap);right:var(--gap);top:66px;bottom:var(--gap);display:grid;grid-template-columns:var(--left) var(--gap) minmax(0,1fr) var(--gap) var(--side);transition:grid-template-columns .22s ease}
+.app.noanim{transition:none}
+.app>*{min-height:0}
+.col{display:flex;flex-direction:column;gap:var(--gap);min-width:0;min-height:0}
+.tile{background:var(--pane);border:2px solid var(--line);border-radius:var(--rad);padding:16px 18px;overflow:hidden;min-width:0}
+.tile h2{font-size:15px;font-weight:500;color:var(--dim);margin-bottom:8px}
+.row{display:flex;align-items:center;margin:0 -10px;border-radius:calc(var(--rad)*.5);height:38px}
+.row.on{background:var(--sel)}
+.row>.nm{flex:1;min-width:0;height:38px;padding:0 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;touch-action:none}
+.row .beside{padding:8px 10px;color:var(--dim);line-height:0}
+.row .beside:hover{color:var(--hot)}
+.gl{width:20px;height:16px;border:2px solid currentColor;border-radius:3px;display:inline-flex;gap:0}
+.gl i{flex:1}.gl i+i{border-left:2px solid currentColor}
+.gl.l i:first-child,.gl.r i:last-child{background:currentColor}
+.row .gl.l,.row .gl.r{color:var(--hot)}
+.nav{flex:1;display:flex;flex-direction:column;padding:14px 18px}
+.new{display:flex;align-items:center;gap:10px;margin:0 -8px 12px;padding:7px 12px;border-radius:calc(var(--rad)*.7);background:var(--sel)}
+.new:hover{background:var(--line)}
+.plus{color:var(--hot);font-size:22px;line-height:1}
+#sessions{flex:1;overflow-y:auto;scrollbar-width:none;margin:0 -18px;padding:0 18px}
+.fold{display:flex;align-items:center;margin:6px -10px 0;height:34px;color:var(--dim)}
+.fold .nm{flex:1;min-width:0;display:flex;align-items:center;gap:9px;padding:0 10px;height:34px;white-space:nowrap}
+.fold .nm:hover{color:var(--text)}
+.fold .add{padding:4px 11px;font-size:20px;line-height:1}.fold .add:hover{color:var(--hot)}
+.tri{flex:none;border:5px solid transparent;border-top:7px solid currentColor;border-bottom:0}
+.shutf .tri{transform:rotate(-90deg)}
+.row.sub .nm{padding-left:29px;line-height:38px;color:var(--dim)}
+.row.sub .nm:hover,.row.sub.open .nm{color:var(--text)}
+.row.sub{position:relative}
+.row.sub.open::before{content:"";position:absolute;left:13px;top:12px;width:4px;height:14px;border-radius:2px;background:var(--line)}
+.row.sub.open.on::before{background:var(--hot)}
+.row .st{margin-right:14px}
+.toast{position:absolute;left:50%;bottom:34px;transform:translateX(-50%);z-index:20;background:var(--hot);color:var(--onhot);padding:9px 18px;border-radius:var(--rad);white-space:nowrap;pointer-events:none}
+.chat header{user-select:none;-webkit-user-select:none}
+/* Styles for reorder.js. Timing lives in the script. */
+.chat>header{cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
+.chat:only-of-type>header{cursor:default}
+
+.hd-drag,.hd-drag *{cursor:grabbing!important}
+.hd-drag>.div{pointer-events:none}
+.hd-held{z-index:5}
+.hd-up{box-shadow:0 14px 34px rgba(0,0,0,.38),0 3px 8px rgba(0,0,0,.24)}
+
+.st{flex:none;width:9px;height:9px;border-radius:50%;margin-left:4px}
+.st.ask1{background:var(--hot)}.st.busy1{background:var(--ok);animation:bl 1.2s steps(2) infinite}
+.foot{position:relative;display:flex;align-items:center;gap:6px;margin:0 12px;padding:0 0 10px;font-size:15px;color:var(--dim)}
+.pick{display:flex;align-items:center;gap:8px;padding:4px 9px;border-radius:calc(var(--rad)*.5);white-space:nowrap}
+.pick:hover,.pick[aria-expanded=true]{background:var(--sel);color:var(--text)}
+.foot .r{margin-left:auto}
+.ring{width:17px;height:17px;border-radius:50%;-webkit-mask:radial-gradient(circle,transparent 4.6px,#000 5.2px);mask:radial-gradient(circle,transparent 4.6px,#000 5.2px)}
+.pop{position:absolute;bottom:calc(100% - 4px);z-index:6;width:310px;background:var(--pane);color:var(--text);border:2px solid var(--line);border-radius:var(--rad);padding:8px;box-shadow:0 10px 24px rgba(0,0,0,.3)}
+.pop.l{left:0}.pop.rt{right:0}
+.pop button.it{display:block;width:100%;padding:8px 10px;border-radius:calc(var(--rad)*.5)}
+.pop button.it:hover,.pop button.it.on{background:var(--sel)}
+.pop .it span,.pop p{display:block;color:var(--dim);font-size:15px}
+.pop p{padding:8px 10px 4px}
+.pop .ln{display:flex;justify-content:space-between;padding:2px 10px}
+.meter{height:8px;background:var(--sel);border-radius:4px;margin:8px 10px 10px;overflow:hidden}.meter i{display:block;height:100%;background:var(--ok)}
+.start{flex:1;min-height:0;overflow-y:auto;scrollbar-width:none;display:flex;flex-direction:column;justify-content:center;padding:10px 24px}
+.start>div{width:100%;max-width:560px;margin:0 auto}
+.start h3{font-size:25px;font-weight:500;line-height:1.3;margin-bottom:16px}
+.fr{display:flex;align-items:baseline;gap:12px;width:100%;padding:9px 14px;border:2px solid transparent;border-radius:calc(var(--rad)*.7)}
+.fr span{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fr em{font-style:normal;color:var(--dim);margin-left:auto;white-space:nowrap;font-size:15px}
+.fr:hover{background:var(--sel)}.fr[aria-checked=true]{border-color:var(--hot);background:var(--sel)}
+.path{width:100%;padding:9px 14px;border:2px solid var(--line);border-radius:calc(var(--rad)*.7);outline:0;user-select:text;-webkit-user-select:text}
+.path:focus{border-color:var(--hot)}
+.box{margin-top:22px;border:2px solid var(--line);border-radius:var(--rad)}
+.box:focus-within{border-color:var(--hot)}
+.box textarea{display:block;width:100%;height:92px;resize:none;background:none;border:0;outline:0;font:inherit;color:inherit;padding:14px 16px;user-select:text;-webkit-user-select:text}
+.box textarea::placeholder,.path::placeholder{color:var(--dim);opacity:1}
+.go{margin-left:auto;background:var(--hot);color:var(--onhot);padding:5px 15px;border-radius:calc(var(--rad)*.5)}
+.go:disabled{background:var(--sel);color:var(--dim);cursor:default}
+
+.chats{position:relative;display:flex;min-width:0;min-height:0}
+.chat{display:flex;flex-direction:column;flex:1 1 0;padding:0;position:relative}
+.chat.hot{border-color:var(--hot)}
+.chat header{display:flex;align-items:center;gap:10px;padding:10px 10px 8px 20px;color:var(--dim);font-size:15px;white-space:nowrap}
+.chat header b{font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis}
+.chat header span{margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.chat header b{flex:none;max-width:65%}
+.chat header button{padding:7px 9px;border-radius:4px;line-height:0}
+.chat header button:hover{background:var(--sel);color:var(--text)}
+.log{flex:1;min-height:0;overflow-y:auto;padding:6px 20px 16px;scrollbar-width:none;overflow-wrap:break-word}
+.m{margin-bottom:18px}.who{display:block}.who.you{color:var(--hot)}.who.ai{color:var(--ok)}
+.cmd{border-left:3px solid var(--link);padding-left:14px;margin-bottom:18px;color:var(--link)}.cmd span{display:block;color:var(--dim)}
+.ask{background:var(--sel);border-radius:calc(var(--rad)*.7);padding:14px 16px;margin-bottom:18px}
+.ask div{display:flex;gap:10px;margin-top:10px}
+.ask button{padding:4px 13px;border-radius:calc(var(--rad)*.5);background:var(--line)}
+.ask .y{background:var(--ok);color:var(--onok)}
+.chat form{display:flex;gap:10px;margin:0 20px;padding:13px 0 15px;border-top:2px solid var(--line)}
+.chat form span{color:var(--hot)}
+.chat form input{flex:1;min-width:0;outline:0;caret-color:var(--hot);user-select:text;-webkit-user-select:text}
+.chat form input::placeholder{color:var(--dim);opacity:1}
+.busy::after{content:"";display:inline-block;width:10px;height:19px;background:var(--ok);margin-left:8px;vertical-align:-4px;animation:bl 1s steps(2) infinite}
+@keyframes bl{50%{opacity:0}}
+.div{flex:0 0 var(--gap);min-width:4px}
+.gut::before,.div::before{content:"";position:absolute;inset:0 -5px}
+.div,.gut{cursor:col-resize;position:relative;touch-action:none;border-radius:4px}
+.div::after,.gut::after{content:"";position:absolute;left:50%;top:50%;width:4px;height:52px;margin:-26px 0 0 -2px;border-radius:2px;background:var(--line)}
+.div:hover::after,.gut:hover::after,.gut.act::after{background:var(--hot)}
+.drop{position:absolute;top:0;bottom:0;border:3px dashed var(--hot);background:color-mix(in srgb,var(--hot) 20%,transparent);border-radius:var(--rad);display:none;place-items:center;pointer-events:none;z-index:4}
+.drop b{background:var(--hot);color:var(--onhot);padding:4px 14px;border-radius:calc(var(--rad)*.5);font-weight:500}
+.ghost{position:fixed;z-index:99;pointer-events:none;padding:6px 14px;border-radius:6px;font:500 14px "Sometype Mono",Menlo,monospace;display:none}
+
+.strip{display:none;flex-direction:column;gap:var(--gap);height:100%}
+.strip button{flex:1;background:var(--pane);border:2px solid var(--line);border-radius:var(--rad);color:var(--dim);writing-mode:vertical-rl;text-align:center;font-size:15px}
+.strip button:hover{color:var(--text)}
+.side{position:relative}
+.side .full{display:flex;flex-direction:column;gap:var(--gap);height:100%}
+.side .full .tile{flex:1;white-space:pre;overflow:hidden}
+.side h2{display:flex;justify-content:space-between}
+.shut .full{display:none}.shut .strip{display:flex}
+.c-link{color:var(--link)}.c-ok{color:var(--ok)}.c-dim{color:var(--dim)}
+.how{max-width:74ch;margin:14px auto 0;font-size:16px}
+.how b{font-weight:700}
+kbd{font:500 14px "Sometype Mono",Menlo,monospace;background:#cfd4d7;border-radius:4px;padding:1px 6px}
+@media(max-width:700px){.page{padding:14px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="controls">
+    <div class="presets" id="presets" role="group" aria-label="Color palette"></div>
+    <div class="tune">
+      <label><input type="color" id="c-bg">Behind</label>
+      <label><input type="color" id="c-pane">Panes</label>
+      <label><input type="color" id="c-hot">Highlight</label>
+      <label>Gaps <input type="range" id="r-gap" min="4" max="28" value="9"></label>
+      <label>Corners <input type="range" id="r-rad" min="0" max="22" value="22"></label>
+      <button id="copy">Copy theme</button>
+    </div>
+  </div>
+
+  <div class="scroll"><div class="frame" id="frame"><div class="board" id="board">
+    <svg class="wall" viewBox="0 0 1440 900" fill="none" stroke-width="2" id="wall"></svg>
+    <div class="bar"><div class="chip"><span id="spd"></span><span class="c-link" id="mem"></span><span>Sun 4:52 PM</span></div></div>
+    <div class="app" id="app">
+      <div class="col"><div class="tile nav"><button class="new" id="new"><span class="plus">+</span>new session</button><div id="sessions"></div></div></div>
+      <div class="gut" id="gl" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize sessions"></div>
+      <div class="chats" id="chats"></div>
+      <div class="gut" id="gr" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize files and terminal"></div>
+      <div class="side" id="side">
+        <div class="full"><div class="tile"><h2><span id="f-h"></span><button data-side aria-label="Hide files and terminal">hide</button></h2><div id="files"></div></div><div class="tile"><h2>terminal</h2><div id="term"></div></div></div>
+        <div class="strip"><button data-side>files</button><button data-side>terminal</button></div>
+      </div>
+    </div>
+  </div></div></div>
+  <p class="how"><b>Try:</b> double-click a session to add it on the right, up to three chats. Drag a chat by its header to rearrange. Double-click the header to minimize it back into the sidebar, or press × to close. A single click on a session opens it in the highlighted chat.</p>
+</div>
+
+<script>
+const $=s=>document.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+
+/* ---- themes ---- */
+const T={
+ Signal:{bg:'#162331',pane:'#142333',text:'#dce7f0',hot:'#4bf90b',ok:'#7fcfb6',link:'#8dbcf5'},
+ Forest:{bg:'#22332d',pane:'#17231f',text:'#dbe3d4',hot:'#f0ae78',ok:'#a5c78f',link:'#93bfd0'},
+ Harbor:{bg:'#27405a',pane:'#152536',text:'#dce7f0',hot:'#ffd166',ok:'#7fcfb6',link:'#8dbcf5'},
+ Ember:{bg:'#4a2a22',pane:'#271815',text:'#f3e2d6',hot:'#ff8157',ok:'#e6c468',link:'#e5a3b0'},
+ Plum:{bg:'#46324f',pane:'#271c2e',text:'#ecdff0',hot:'#f59ab9',ok:'#bdd58c',link:'#a3c3f0'},
+ Graphite:{bg:'#46494c',pane:'#1f2123',text:'#e4e5e3',hot:'#f3f3ef',ok:'#b9bdb9',link:'#9da6ad'},
+ Daylight:{bg:'#b5c6c4',pane:'#f4f7f6',text:'#22302f',hot:'#b93d18',ok:'#2f7a4d',link:'#23669c'},
+ Blueprint:{bg:'#2450a8',pane:'#e9effb',text:'#152a55',hot:'#c4285c',ok:'#0a6f63',link:'#7a3fa8'}
+};
+let theme={...T.Signal},tname='Signal',gap=9,rad=22;
+const lum=h=>{const c=[1,3,5].map(i=>parseInt(h.substr(i,2),16)/255).map(v=>v<=.03928?v/12.92:((v+.055)/1.055)**2.4);return .2126*c[0]+.7152*c[1]+.0722*c[2]};
+const ink=h=>lum(h)>.3?'#14191b':'#ffffff';
+function paint(){
+  const s=$('#board').style;Object.entries(theme).forEach(([k,v])=>s.setProperty('--'+k,v));
+  s.setProperty('--onhot',ink(theme.hot));s.setProperty('--onok',ink(theme.ok));s.setProperty('--gap',gap+'px');s.setProperty('--rad',rad+'px');
+  for(const k of['bg','pane','hot'])$('#c-'+k).value=theme[k];
+  $$('#presets button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.n===tname));
+  try{localStorage.setItem('look',JSON.stringify({theme,tname,gap,rad}))}catch{}
+}
+Object.entries(T).forEach(([n,t])=>{const b=el('button');b.dataset.n=n;b.dataset.choice='palette-'+n;const w=el('span','sw');[t.bg,t.pane,t.hot].forEach(c=>{const i=el('i');i.style.background=c;w.append(i)});b.append(w,n);b.onclick=()=>{theme={...t};tname=n;paint()};$('#presets').append(b)});
+for(const k of['bg','pane','hot'])$('#c-'+k).oninput=e=>{theme[k]=e.target.value;tname='Custom';
+  if(k==='pane'){const wasDark=lum(theme.text)>.3,dark=lum(theme.pane)<.2;if(dark!==wasDark){const r=dark?T.Forest:T.Daylight;theme.text=r.text;theme.ok=r.ok;theme.link=r.link}}paint()};
+$('#r-gap').oninput=e=>{gap=+e.target.value;paint()};$('#r-rad').oninput=e=>{rad=+e.target.value;paint()};
+$('#copy').onclick=async()=>{const s=`Theme (${tname}): `+Object.entries(theme).map(([k,v])=>k+' '+v).join(', ')+`, gaps ${gap}, corners ${rad}`;let ok=true;try{await navigator.clipboard.writeText(s)}catch{ok=false;prompt('Copy this:',s)}if(ok){$('#copy').textContent='Copied';setTimeout(()=>$('#copy').textContent='Copy theme',1400)}};
+
+/* ---- folders and sessions ---- */
+const D={
+ '~/Downloads':{files:[['images/','96 files'],['pdfs/','71 files'],['other/','47 files']],term:[['du -sh .','6.2G  .']]},
+ '~/code/site':{files:[['src/','auth.js  changed'],['','theme.css'],['test/','auth.test.js']],term:[['npm test','running 38 tests']]},
+ '~/Documents/os':{files:[['./','notes.md'],['','layout.md']],term:[['wc -l notes.md','2 notes.md']]},
+ '~/Documents/trip':{files:[['./','budget.csv'],['','flights.pdf']],term:[['ls','budget.csv  flights.pdf']]}
+};
+const S={
+ sort:{n:'sort downloads',k:9,dir:'~/Downloads',st:'ask1',log:[['you','Sort my Downloads folder by type.'],['cmd','ls ~/Downloads','214 files'],['ai','Found 96 images, 71 PDFs and 47 other files. I\'d make three folders and move everything into them. Nothing gets deleted.'],['ask','Move 214 files into 3 folders?','Moved 214 files. Undo is available.']]},
+ login:{n:'fix login bug',k:14,dir:'~/code/site',st:'busy1',log:[['you','Login keeps kicking me out after a minute.'],['cmd','grep -rn "expires" src/','src/auth.js:41'],['ai','The session expires after 60 seconds because the value is read as seconds, not minutes. I changed line 41 and I\'m running the tests.'],['busy','npm test']]},
+ dark:{n:'add dark mode',k:6,dir:'~/code/site',log:[['you','Add a dark mode to the site.'],['ai','Done. Colors now live in theme.css, and the site follows your Mac\'s light or dark setting.']]},
+ theme:{n:'shell theme notes',k:2,dir:'~/Documents/os',log:[['you','Keep a list of things I want the shell to do.'],['ai','Started notes.md with two items: one theme file for everything, and chats that split side by side.']]},
+ lay:{n:'app layout',k:3,dir:'~/Documents/os',log:[['you','Write down the layout we settled on.'],['ai','Saved to layout.md: sessions on the left, chats in the middle, files and terminal on the right.']]},
+ trip:{n:'trip budget',k:4,dir:'~/Documents/trip',log:[['you','What did I plan to spend per day?'],['cmd','cat budget.csv','12 rows'],['ai','$140 a day across 9 days, $1,260 total. Food is the biggest part at $55 a day.']]}
+};
+const M=[['muse 1.5','smarter, about 18 tok/s',18,31],['qwen4','faster, about 54 tok/s',54,39]];let model=0;
+let panes=['sort','login'],W=[1,1],focus=0,shut=true,auto=true,busy=false,L=270,R=330,folded=new Set(),nf='~/Downloads',draft='',typing=false,prev='sort',made=0;
+const base=p=>p.replace(/\/+$/,'').split('/').pop()||p;
+const dirOf=id=>id==='new'?nf:S[id].dir;
+
+function glyph(c){const g=el('span','gl '+c);g.append(el('i'),el('i'));return g}
+function msg(m,s){
+  const log=s.log,[t,a,b]=m;let d;
+  if(t==='cmd'){d=el('div','cmd','$ '+a);d.append(el('span','',b))}
+  else if(t==='busy'){d=el('div','cmd busy','$ '+a)}
+  else if(t==='ask'){d=el('div','ask',a);const r=el('div'),y=el('button','y','y allow'),n=el('button','','n deny');const end=x=>{d.textContent=x;log[log.indexOf(m)]=['note',x];s.st=null;sync()};y.onclick=()=>end(b);n.onclick=()=>end('Denied. Nothing moved.');r.append(y,n);d.append(r)}
+  else if(t==='note'){d=el('div','ask',a)}
+  else{d=el('div','m');d.append(el('span','who '+t,t==='you'?'you':M[model][0].split(' ')[0]),a)}
+  return d}
+
+/* menus under the chat */
+function closePop(){$$('.pop').forEach(p=>p.remove());$$('.pick').forEach(b=>b.setAttribute('aria-expanded','false'))}
+function pop(host,btn,side,fill){const was=btn.getAttribute('aria-expanded')==='true';closePop();if(was)return;const p=el('div','pop '+side);fill(p);host.append(p);btn.setAttribute('aria-expanded','true');p.querySelector('button')?.focus({preventScroll:true})}
+addEventListener('pointerdown',e=>{if(!e.target.closest('.pop,.pick'))closePop()});
+addEventListener('keydown',e=>{if(e.key==='Escape')closePop()});
+function modelPick(host){const m=el('button','pick',M[model][0]);m.append(el('i','tri'));m.setAttribute('aria-expanded','false');m.setAttribute('aria-label','Model: '+M[model][0]);
+  m.onclick=()=>pop(host,m,'l',p=>{M.forEach((x,j)=>{const b=el('button','it'+(j===model?' on':''),x[0]);b.append(el('span','',x[1]));b.onclick=()=>{model=j;render()};p.append(b)});if(panes.length>1)p.append(el('p','','Changes every open chat. Only one model fits in memory.'))});return m}
+function foot(s){const f=el('div','foot'),c=el('button','pick r'),g=el('span','ring'),pc=s.k/32*100;g.style.background=`conic-gradient(var(--ok) ${pc}%,var(--line) 0)`;c.append(g,s.k+'k / 32k');c.setAttribute('aria-expanded','false');c.setAttribute('aria-label',`Context: ${s.k}k of 32k used`);
+  c.onclick=()=>pop(f,c,'rt',p=>{const ln=(a,b)=>{const l=el('div','ln',a);l.append(el('span','c-dim',b));return l};const mt=el('div','meter'),i=el('i');i.style.width=pc+'%';mt.append(i);
+    p.append(ln('context used',Math.round(pc)+'%'),mt,ln('instructions','1k'),ln('chat and files',(s.k-1)+'k'),ln('free',(32-s.k)+'k'));
+    if(s.k>3){const b=el('button','it','shorten chat');b.append(el('span','','summarize older messages to free space'));b.onclick=()=>{s.k=Math.ceil(s.k/2);render()};p.append(b)}});
+  f.append(modelPick(f),c);return f}
+
+function head(id,i,title){const h=el('header');h.append(el('b','',title),el('span','',id==='new'?'':S[id].dir));h.tabIndex=0;h.title='Drag to move, double-click to minimize';
+  if(!(id==='new'&&panes.length<2)){const b=el('button');b.setAttribute('aria-label','Close '+title);b.title='Close';b.style.cssText='font-size:19px;line-height:16px';b.textContent='×';b.onclick=e=>{e.stopPropagation();close(i)};h.append(b)}
+  return h}
+function chat(id,i){
+  const c=el('section','tile chat'),title=id==='new'?'new session':S[id].n;c.setAttribute('aria-label',title);c.append(head(id,i,title));
+  if(id==='new')c.append(starter(i));
+  else{const s=S[id],l=el('div','log');s.log.forEach(m=>l.append(msg(m,s)));
+    const f=el('form'),inp=el('input');inp.placeholder='ask, or / for commands';inp.setAttribute('aria-label','Message '+s.n);f.append(el('span','','>'),inp);
+    f.onsubmit=e=>{e.preventDefault();const v=inp.value.trim();if(!v)return;[['you',v],['note','Mockup only, no model connected yet.']].forEach(m=>{s.log.push(m);l.append(msg(m,s))});inp.value='';l.scrollTop=1e6};
+    c.append(l,f,foot(s))}
+  c.addEventListener('pointerdown',()=>setFocus(i));c.addEventListener('focusin',()=>setFocus(i));return c}
+
+/* new session page */
+function starter(i){
+  const o=el('div','start'),w=el('div'),list=el('div');o.append(w);w.append(el('h3','','Which folder should this work in?'),list);
+  list.setAttribute('role','radiogroup');list.setAttribute('aria-label','Folder');
+  Object.keys(D).forEach(d=>{const b=el('button','fr',base(d)),n=Object.values(S).filter(s=>s.dir===d).length;b.setAttribute('role','radio');b.setAttribute('aria-checked',d===nf&&!typing);b.append(el('span','',d),el('em','',n===1?'1 session':n?n+' sessions':''));b.onclick=()=>{nf=d;typing=false;render()};list.append(b)});
+  if(typing){const p=el('input','path');p.placeholder='~/path/to/folder, then Return';p.setAttribute('aria-label','Folder path');p.onkeydown=e=>{const v=p.value.trim();if(e.key==='Enter'&&v){const d=/^[~\/]/.test(v)?v:'~/'+v;D[d]??={files:[],term:[]};nf=d;typing=false;render()}if(e.key==='Escape'){typing=false;render()}};w.append(p);setTimeout(()=>p.focus({preventScroll:true}))}
+  else{const b=el('button','fr','choose another folder');b.onclick=()=>{typing=true;render()};w.append(b)}
+  const bx=el('div','box'),t=el('textarea'),f=el('div','foot'),g=el('button','go','start');t.placeholder='What do you want to do?';t.setAttribute('aria-label','First message');t.value=draft;g.disabled=!draft.trim();
+  const start=()=>{const v=draft.trim();if(!v)return;const id='x'+ ++made;S[id]={n:v.toLowerCase().replace(/[.?!]+$/,'').split(/\s+/).slice(0,4).join(' '),dir:nf,k:1,log:[['you',v],['note','Mockup only, no model connected yet.']]};draft='';folded.delete(nf);panes[i]=id;focus=i;render()};
+  t.oninput=()=>{draft=t.value;g.disabled=!draft.trim()};t.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();start()}};g.onclick=start;
+  f.append(modelPick(f),g);bx.append(t,f);w.append(bx);return o}
+function openNew(d){if(busy)return;if(d)nf=d;typing=false;const at=panes.indexOf('new');if(at>=0)focus=at;else{prev=panes[focus];panes[focus]='new'}render();$('#chats .box textarea').focus({preventScroll:true})}
+$('#new').onclick=()=>openNew();
+
+function sizes(){$$('#chats>.chat').forEach((c,i)=>c.style.flexGrow=W[i]);$$('#chats>.div').forEach((d,i)=>d.setAttribute('aria-valuenow',Math.round(W[i]/(W[i]+W[i+1])*100)))}
+function pull(i,f){const sum=W[i]+W[i+1],c=$$('#chats>.chat'),px=c[i].offsetWidth+c[i+1].offsetWidth,m=Math.min(.45,230/px);f=Math.max(m,Math.min(1-m,f));W[i]=sum*f;W[i+1]=sum*(1-f);sizes()}
+function divider(i){const d=el('div','div');d.tabIndex=0;d.setAttribute('role','separator');d.setAttribute('aria-label','Resize chats');d.setAttribute('aria-orientation','vertical');
+  d.onpointerdown=e=>{e.preventDefault();d.setPointerCapture(e.pointerId);const c=$$('#chats>.chat'),a=c[i].getBoundingClientRect().left,b=c[i+1].getBoundingClientRect().right;d.onpointermove=v=>pull(i,(v.clientX-a)/(b-a))};
+  d.onpointerup=d.onpointercancel=()=>d.onpointermove=null;d.ondblclick=()=>pull(i,.5);
+  d.onkeydown=e=>{const k={ArrowLeft:-.04,ArrowRight:.04}[e.key];if(k)pull(i,W[i]/(W[i]+W[i+1])+k)};return d}
+function render(){const w=$('#chats'),at={};$$('#chats>.chat').forEach(c=>{const l=c.querySelector('.log');if(l)at[c.dataset.id]=l.scrollTop});w.replaceChildren();panes.forEach((id,i)=>{if(i)w.append(divider(i-1));const c=chat(id,i);c.dataset.id=id;w.append(c)});sizes();sync();$$('#chats>.chat').forEach(c=>{const l=c.querySelector('.log');if(l&&at[c.dataset.id])l.scrollTop=at[c.dataset.id]})}
+let tap;
+function sync(){
+  $$('#chats>.chat').forEach((c,i)=>c.classList.toggle('hot',i===focus));
+  const box=$('#sessions'),top=box.scrollTop;box.replaceChildren();
+  Object.keys(D).forEach(d=>{const ids=Object.keys(S).filter(k=>S[k].dir===d);if(!ids.length)return;const off=folded.has(d);
+    const h=el('div','fold'+(off?' shutf':''));h.dataset.dir=d;const t=el('button','nm');t.append(el('i','tri'),base(d));t.title=d;t.setAttribute('aria-expanded',!off);t.onclick=()=>{off?folded.delete(d):folded.add(d);sync()};
+    const a=el('button','add','+');a.setAttribute('aria-label','New session in '+base(d));a.onclick=()=>openNew(d);h.append(t,a);box.append(h);
+    if(!off)ids.forEach(id=>{const s=S[id],at=panes.indexOf(id),r=el('div','row sub'+(at>=0?' open':'')+(at>=0&&at===focus?' on':''));
+      const n=el('button','nm',s.n);n.title='Click to open, double-click to add on the right';
+      n.onclick=e=>{if(e.detail>1)return;clearTimeout(tap);if(at>=0||!e.detail)return open(id);tap=setTimeout(()=>open(id),230)};
+      n.ondblclick=()=>{clearTimeout(tap);add(id)};n.onkeydown=e=>{if(e.key==='Enter'&&e.shiftKey){e.preventDefault();add(id)}};r.dataset.id=id;r.append(n);
+      if(s.st){const q=el('span','st '+s.st);q.title=s.st==='ask1'?'Waiting for your answer':'Working';q.setAttribute('role','img');q.setAttribute('aria-label',q.title);r.append(q)}
+      box.append(r)})});
+  box.scrollTop=top;
+  const dir=dirOf(panes[focus]),x=D[dir];$('#f-h').textContent=dir;const f=$('#files');f.replaceChildren();if(!x.files.length)f.append(el('div','c-dim','nothing here yet'));x.files.forEach(([d,y])=>{if(d)f.append(el('div','c-link',d));f.append(el('div','','  '+y))});
+  const t=$('#term');t.replaceChildren();x.term.forEach(([c,o])=>{const l=el('div');l.append(el('span','c-ok','~ '),c);t.append(l,el('div','c-dim',o))});t.append(el('span','c-ok','~ '));
+  $('#spd').textContent=M[model][2]+' tok/s';$('#mem').textContent=M[model][3]+' of 48 GB';layout()}
+function layout(){$('#side').classList.toggle('shut',shut);const b=$('#board').style;b.setProperty('--left',L+'px');b.setProperty('--side',shut?'46px':R+'px')}
+function setFocus(i){if(i!==focus&&panes[i]){focus=i;sync()}}
+function open(id){if(busy)return;const at=panes.indexOf(id);if(at>=0)focus=at;else panes[focus]=id;render()}
+function say(t){$('.toast')?.remove();const d=el('div','toast',t);d.setAttribute('role','status');$('#board').append(d);setTimeout(()=>d.remove(),2200)}
+function fit(){if(panes.length>1&&!shut){shut=true;auto=true}else if(panes.length<2&&shut&&auto){shut=false;auto=false}
+  const most=room()-(shut?46:R);if(L>most)L=Math.max(190,most)}
+const home=id=>$(`#sessions .row[data-id="${id}"]`)||(S[id]&&$$('#sessions .fold').find(f=>f.dataset.dir===S[id].dir));
+async function add(id){
+  if(busy)return;if(panes.includes(id)){focus=panes.indexOf(id);return render()}
+  if(panes.length>2)return say('Three chats is the most that fits. Close or minimize one first.');
+  if(panes.length===1&&panes[0]==='new'){panes=[id];W=[1]}else{W.push(W.reduce((a,b)=>a+b)/W.length);panes.push(id)}
+  focus=panes.indexOf(id);busy=true;const app=$('#app');app.classList.add('noanim');fit();render();
+  try{await genie($$('#chats>.chat')[focus],home(id),{host:$('#board'),reverse:true})}finally{busy=false;app.classList.remove('noanim')}}
+async function drop(i){ // let the neighbours grow into the space, then remove
+  const c=$$('#chats>.chat')[i];if(panes.length>1&&c&&!matchMedia('(prefers-reduced-motion:reduce)').matches){c.style.visibility='hidden';c.style.minWidth=0;c.style.transition='flex-grow .11s ease-out';c.style.flexGrow='.0001';await new Promise(r=>setTimeout(r,115))}
+  const id=panes[i];panes.splice(i,1);W.splice(i,1);if(!panes.length){panes=['new'];W=[1]}
+  if(focus>i||focus>=panes.length)focus=Math.max(0,focus-1);if(S[id])prev=id;fit();render()}
+async function close(i){if(busy)return;busy=true;try{await drop(i)}finally{busy=false}}
+async function minimize(i){if(busy)return;const id=panes[i];if(id==='new')return panes.length>1?close(i):undefined;
+  busy=true;try{await genie($$('#chats>.chat')[i],home(id),{host:$('#board')});await drop(i)}finally{busy=false}}
+$$('[data-side]').forEach(b=>b.onclick=()=>{shut=!shut;auto=false;if(!shut)R=Math.max(200,Math.min(R,room()-L));layout()});
+
+/* ---- drag the gaps between sections ---- */
+function room(){return $('#app').offsetWidth-2*gap-panes.length*(panes.length>2?270:320)}
+function setL(v){L=Math.round(Math.max(190,Math.min(v,460,room()-(shut?46:R))))}
+function setR(v){if(v<130){shut=true;return}shut=false;R=Math.round(Math.max(200,Math.min(v,620,room()-L)))}
+[['#gl',0],['#gr',1]].forEach(([q,right])=>{const g=$(q),app=$('#app');
+  g.onpointerdown=e=>{e.preventDefault();g.setPointerCapture(e.pointerId);g.classList.add('act');app.classList.add('noanim');
+    g.onpointermove=v=>{const r=app.getBoundingClientRect(),k=r.width/app.offsetWidth;right?setR((r.right-v.clientX)/k-gap/2):setL((v.clientX-r.left)/k-gap/2);layout()}};
+  g.onpointerup=g.onpointercancel=()=>{g.onpointermove=null;g.classList.remove('act');app.classList.remove('noanim')};
+  g.ondblclick=()=>{if(right){shut=false;setR(330)}else setL(270);layout()};
+  g.onkeydown=e=>{const k={ArrowLeft:-20,ArrowRight:20}[e.key];if(!k)return;right?setR((shut?110:R)-k):setL(L+k);layout()}});
+
+
+/* ---- header drag, genie ---- */
+/*
+ * headerDrag({container, host, onReorder, onDoubleClick})
+ *
+ * Drag a pane by its header to rearrange the panes in a flex row.
+ *   container      the row. Its children are .chat panes with a .div divider between each pair.
+ *   host           the element carrying the CSS scale; used to turn screen pixels into local ones.
+ *   onReorder      (fromIndex, toIndex) after the drop settles, only if the order changed.
+ *                  Same meaning as: panes.splice(to, 0, panes.splice(from, 1)[0])
+ *   onDoubleClick  (index, paneEl) for a double-click on a header, not on its controls.
+ *
+ * All listeners live on the container or window, so the caller may replace the children at any time.
+ */
+function headerDrag({container, host, onReorder, onDoubleClick}) {
+  const START = 6;      // screen px before a press becomes a drag
+  const MS = 180;       // slide and settle time
+  const EASE = 'cubic-bezier(.2,.7,.2,1)';
+  const CONTROLS = 'button,input,textarea,select,a,[contenteditable]';
+
+  let press = null;     // the pointer currently held down on a header
+  let drag = null;      // the lifted pane, from pick-up until it has settled
+  let recent = [];      // last two presses; both must be clean header presses to make a double-click
+  let swallow = false;  // eat the click the browser sends after a drag
+
+  const kids = sel => [...container.children].filter(c => c.matches(sel));
+  const panes = () => kids('.chat');
+  const scale = () => host.getBoundingClientRect().width / host.offsetWidth || 1;
+  const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const slide = (el, x) => { el.style.transform = `translateX(${x}px)`; };
+
+  /* index of the pane whose header contains this element, or -1 */
+  function headerIndex(target) {
+    const h = target.closest('header');
+    return h && !target.closest(CONTROLS) ? panes().indexOf(h.parentElement) : -1;
+  }
+
+  /* ---- geometry, all in local pixels ---- */
+
+  /* For every possible landing index: where each pane and divider would sit. */
+  function plan(from, left, width) {
+    const n = left.length;
+    const gap = left.slice(1).map((x, i) => x - left[i] - width[i]);
+    return left.map((_, to) => {
+      const order = [...Array(n).keys()].filter(i => i !== from);
+      order.splice(to, 0, from);
+      const pane = [], divider = [];
+      let x = left[0];
+      order.forEach((p, k) => {
+        pane[p] = x;
+        x += width[p];
+        if (k < n - 1) { divider[k] = x - left[k] - width[k]; x += gap[k]; }  // shift from its own place
+      });
+      return {pane, divider};
+    });
+  }
+
+  function arrange(to) {
+    const d = drag, p = d.plans[to];
+    d.to = to;
+    d.panes.forEach((el, i) => { if (i !== d.from) slide(el, p.pane[i] - d.left[i]); });
+    d.dividers.forEach((el, k) => slide(el, p.divider[k] || 0));
+  }
+
+  /* ---- drag ---- */
+
+  function lift() {
+    const list = panes(), from = press.index;
+    if (list.length < 2 || list.length !== press.count) return;
+    const k = scale(), x0 = container.getBoundingClientRect().left;
+    const rects = list.map(p => p.getBoundingClientRect());
+    const left = rects.map(r => (r.left - x0) / k), width = rects.map(r => r.width / k);
+    const ms = calm() ? 0 : MS;
+    drag = {panes: list, dividers: kids('.div'), from, to: from, left, ms, settling: false,
+            plans: plan(from, left, width)};
+    try { container.setPointerCapture(press.id); } catch {}
+    container.classList.add('hd-drag');
+    list.forEach((el, i) => {
+      el.style.transition = i === from ? `box-shadow ${ms}ms` : `transform ${ms}ms ${EASE}`;
+    });
+    drag.dividers.forEach(el => {
+      el.style.transition = `transform ${ms}ms ${EASE}, opacity ${ms}ms`;
+      el.style.opacity = 0;
+    });
+    list[from].classList.add('hd-held', 'hd-up');
+  }
+
+  /* The caller re-rendered under us: the panes we hold are gone. */
+  const stale = () => {
+    const now = panes();
+    return now.length !== drag.panes.length || now.some((p, i) => p !== drag.panes[i]);
+  };
+
+  function follow(clientX) {
+    const d = drag, at = to => d.plans[to].pane[d.from];
+    const x = Math.max(at(0), Math.min(at(d.panes.length - 1), d.left[d.from] + (clientX - press.x) / scale()));
+    slide(d.panes[d.from], x - d.left[d.from]);
+    let to = 0;
+    d.plans.forEach((_, i) => { if (Math.abs(at(i) - x) < Math.abs(at(to) - x)) to = i; });
+    if (to !== d.to) arrange(to);
+  }
+
+  /* Ease into the landing place (or back home), then hand over. */
+  function settle(to) {
+    const d = drag, el = d.panes[d.from];
+    d.settling = true;
+    el.style.transition = `transform ${d.ms}ms ${EASE}, box-shadow ${d.ms}ms`;
+    el.classList.remove('hd-up');
+    arrange(to);
+    slide(el, d.plans[to].pane[d.from] - d.left[d.from]);
+    d.dividers.forEach(v => { v.style.opacity = 1; });
+    const done = () => {
+      const changed = to !== d.from && !stale();
+      clear();
+      if (changed) onReorder?.(d.from, to);
+    };
+    d.ms ? setTimeout(done, d.ms + 30) : done();   // the transition starts a frame late
+  }
+
+  function clear() {
+    for (const el of [...drag.panes, ...drag.dividers]) {
+      for (const p of ['transition', 'transform', 'opacity']) el.style.removeProperty(p);
+      el.classList.remove('hd-held', 'hd-up');
+    }
+    container.classList.remove('hd-drag');
+    drag = null;
+  }
+
+  const dragging = () => drag && !drag.settling;
+
+  /* ---- pointer ---- */
+
+  container.addEventListener('pointerdown', e => {
+    if (press && e.pointerId === press.id) cancel(e);   // its release never reached us
+    if (!e.isPrimary || press) return;
+    swallow = false;
+    const index = e.button === 0 && !e.ctrlKey && !drag ? headerIndex(e.target) : -1;
+    recent = [recent[1], {index, moved: false}];
+    if (index < 0) return;
+    press = {id: e.pointerId, x: e.clientX, y: e.clientY, index, count: panes().length, log: recent[1]};
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', cancel);
+  });
+
+  function release() {
+    press = null;
+    removeEventListener('pointermove', move);
+    removeEventListener('pointerup', up);
+    removeEventListener('pointercancel', cancel);
+  }
+
+  function move(e) {
+    if (e.pointerId !== press.id) return;
+    if (!(e.buttons & 1)) return cancel(e);        // the release happened where we could not see it
+    if (!press.log.moved) {
+      if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < START) return;
+      press.log.moved = true;                      // one lift per press, even after Escape
+      lift();
+    }
+    if (!dragging()) return;
+    if (stale()) return clear();
+    e.preventDefault();
+    follow(e.clientX);
+  }
+
+  function up(e) {
+    if (e.pointerId !== press.id) return;
+    if (press.log.moved && press.count > 1) {
+      swallow = true;
+      setTimeout(() => { swallow = false; });
+    }
+    if (dragging()) {
+      if (stale()) clear();
+      else { follow(e.clientX); settle(drag.to); }
+    }
+    release();
+  }
+
+  function cancel(e) {
+    if (e.pointerId !== press.id) return;
+    if (dragging()) settle(drag.from);
+    release();
+  }
+
+  container.addEventListener('lostpointercapture', e => {
+    if (press && e.pointerId === press.id && dragging()) cancel(e);
+  });
+
+  addEventListener('click', e => {
+    if (!swallow || !e.detail) return;
+    swallow = false;
+    e.stopPropagation();
+    e.preventDefault();
+  }, true);
+
+  container.addEventListener('selectstart', e => { if (press) e.preventDefault(); });
+
+  container.addEventListener('dblclick', e => {
+    const i = headerIndex(e.target), clean = p => p && p.index === i && !p.moved;
+    if (i < 0 || drag || !recent.every(clean) || recent.length < 2) return;
+    recent = [];
+    onDoubleClick?.(i, panes()[i]);
+  });
+
+  /* ---- keyboard ---- */
+
+  addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !dragging()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    settle(drag.from);
+  }, true);
+
+  container.addEventListener('keydown', e => {
+    const step = {ArrowLeft: -1, ArrowRight: 1}[e.key];
+    if (!step || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !e.target.matches('header')) return;
+    const from = headerIndex(e.target), to = from + step;
+    if (from < 0) return;
+    e.preventDefault();                            // Alt+Left is "back" in some browsers
+    if (drag || to < 0 || to >= panes().length) return;
+    onReorder?.(from, to);
+    // The re-render dropped focus; put it back on the moved pane so the key can be pressed again.
+    if (!container.contains(document.activeElement)) {
+      panes()[to]?.querySelector(':scope > header')?.focus({preventScroll: true});
+    }
+  });
+}
+
+/* genie(paneEl, targetEl, {host, reverse=false, duration = 230}) -> Promise<void>
+ *
+ * Sucks a pane into a row to its left, or pours it back out (reverse).
+ * The pane is cloned into thin vertical strips. Every frame each strip is mapped onto a
+ * trapezoid with one matrix3d, so neighbours share an edge and the outline is a smooth curve.
+ *
+ * Forward leaves paneEl at visibility:hidden (the caller removes it). Reverse makes it visible again.
+ * Test hook: set genie.debugT to 0..1 to freeze at that progress, null to carry on.
+ */
+(() => {
+  'use strict';
+
+  const STRIP = 11;      // target strip width, board px
+  const OVERLAP = 3;     // extra source px on the right of each strip, hides seams
+  const running = new WeakMap();
+
+  const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smooth = t => t * t * (3 - 2 * t);
+
+  /* Rect of el in host-local px. */
+  function localRect(el, host) {
+    const h = host.getBoundingClientRect(), k = h.width / host.offsetWidth, r = el.getBoundingClientRect();
+    const x = (r.left - h.left) / k - host.clientLeft + host.scrollLeft;
+    const y = (r.top - h.top) / k - host.clientTop + host.scrollTop;
+    return { l: x, t: y, w: r.width / k, h: r.height / k, r: x + r.width / k, b: y + r.height / k };
+  }
+
+  /* The target may be scrolled out of its list: pull it back to the nearest visible edge. */
+  function targetRect(el, host) {
+    const r = localRect(el, host);
+    for (let p = el.parentElement; p && p !== host; p = p.parentElement) {
+      if (getComputedStyle(p).overflowY === 'visible') continue;
+      const c = localRect(p, host), h = Math.min(r.h, c.h);
+      r.t = clamp(r.t, c.t, c.b - h);
+      r.h = h; r.b = r.t + h;
+    }
+    return r;
+  }
+
+  /* One clean, inert copy of the pane, plus the scroll offsets to apply once it is attached. */
+  function snapshot(pane, box) {
+    const node = pane.cloneNode(true), from = [pane, ...pane.querySelectorAll('*')], to = [node, ...node.querySelectorAll('*')];
+    const scrolls = [];
+    from.forEach((a, i) => {
+      const b = to[i];
+      for (const n of ['id', 'name', 'for', 'autofocus']) b.removeAttribute(n);
+      if (a.scrollTop || a.scrollLeft) scrolls.push([i, a.scrollTop, a.scrollLeft]);
+      // A clipped box looks the same as a scroller and does not get a layer of its own.
+      if (i && b.style && a.scrollHeight > a.clientHeight && /auto|scroll/.test(getComputedStyle(a).overflowY)) b.style.overflow = 'hidden';
+    });
+    Object.assign(node.style, {
+      position: 'absolute', top: '0', right: 'auto', bottom: 'auto', margin: '0', flex: 'none',
+      width: box.w + 'px', height: box.h + 'px', minWidth: '0', maxWidth: 'none', minHeight: '0', maxHeight: 'none',
+      boxSizing: 'border-box', visibility: 'visible', transform: 'none'
+    });
+    return { node, scrolls, from };
+  }
+
+  function copyValues(from, copy) {
+    const to = [copy, ...copy.querySelectorAll('*')];
+    from.forEach((a, i) => {
+      const b = to[i];
+      if (a.localName === 'textarea') b.value = a.value;
+      else if (a.localName === 'select') b.selectedIndex = a.selectedIndex;
+      else if (a.localName === 'input' && a.type !== 'file') { b.value = a.value; b.checked = a.checked; }
+    });
+    return to;
+  }
+
+  /* Matrix taking the box (0..w, 0..h) to a trapezoid with vertical sides at xa and xb. */
+  function quad(w, h, xa, ta, ba, xb, tb, bb) {
+    const ha = ba - ta, q = ha / (bb - tb);
+    return `matrix3d(${(xb * q - xa) / w},${(tb * q - ta) / w},0,${(q - 1) / w},0,${ha / h},0,0,0,0,1,0,${xa},${ta},0,1)`;
+  }
+
+  function build(pane, box, host, strips) {
+    const over = document.createElement('div');
+    over.className = 'genie-fx';
+    over.setAttribute('aria-hidden', 'true');
+    over.inert = true;
+    over.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;z-index:50';
+    const css = document.createElement('style');
+    css.textContent = '.genie-fx *,.genie-fx *::before,.genie-fx *::after{animation:none!important;transition:none!important}';
+    over.append(css);
+
+    const cs = getComputedStyle(pane), snap = snapshot(pane, box), n = strips;
+    const radius = parseFloat(cs.borderTopLeftRadius) || 0, line = parseFloat(cs.borderTopWidth) ? cs.borderTopColor : '';
+    const cuts = Array.from({ length: n + 1 }, (_, i) => i === n ? box.w : Math.round(box.w * i / n));
+    const base = 'position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform;';
+    const parts = [], backs = document.createDocumentFragment(), fronts = document.createDocumentFragment(), copies = [];
+
+    for (let i = 0; i < n; i++) {
+      const x = cuts[i], w = cuts[i + 1] - x, wide = Math.min(w + OVERLAP, box.w - x);
+      const front = document.createElement('div');
+      front.style.cssText = base + `width:${wide}px;height:${box.h}px;overflow:hidden;contain:layout paint style`;
+      const copy = snap.node.cloneNode(true);
+      copy.style.left = -x + 'px';
+      copies.push(copyValues(snap.from, copy));
+      front.append(copy);
+      fronts.append(front);
+      // Borders get squashed with the content, so a plain strip behind keeps a constant outline.
+      let back = null;
+      if (n > 1 && line && x >= radius && cuts[i + 1] <= box.w - radius) {
+        back = document.createElement('div');
+        back.style.cssText = base + `width:${wide}px;height:${box.h}px;background:${line}`;
+        backs.append(back);
+      }
+      parts.push({ w, front, back });
+    }
+    over.append(backs, fronts);
+    host.append(over);
+    for (const [i, top, left] of snap.scrolls) for (const c of copies) { c[i].scrollTop = top; c[i].scrollLeft = left; }
+    return { over, parts, cuts };
+  }
+
+  /* t: 0 = pane at rest, 1 = fully inside the row. */
+  function draw(fx, box, row, t) {
+    const { parts, cuts } = fx, n = parts.length;
+    const lip = row.r, mouth = row.r - Math.min(70, row.w * .4);   // funnel closes at lip, content vanishes at mouth
+    const bend = smooth(clamp(t / .5)), outset = 1.5 * bend;
+    const LEAD = .1, LAG = .32;                                     // pinch first, then near edge before far edge
+    const X = [], T = [], B = [];
+    for (let i = 0; i <= n; i++) {
+      const u = cuts[i] / box.w, q = clamp((t - LEAD - LAG * u) / (1 - LEAD - LAG));
+      const x = lerp(box.l + cuts[i], mouth, q * q);
+      const s = bend * smooth(clamp((box.r - x) / (box.r - lip)));
+      const taper = clamp((lip - x) / (lip - mouth)) * row.h * .3 * bend;
+      X.push(x);
+      T.push(lerp(box.t, row.t + 3, s) + taper);
+      B.push(lerp(box.b, row.b - 3, s) - taper);
+    }
+    // Outline thickness is measured vertically, so widen it where the edge is steep.
+    const rim = (E, i) => {
+      const a = Math.max(0, i - 1), b = Math.min(n, i + 1), dx = X[b] - X[a];
+      return outset * (dx > .1 ? Math.min(3, Math.hypot(1, (E[b] - E[a]) / dx)) : 1);
+    };
+    for (let i = 0; i < n; i++) {
+      const { w, front, back } = parts[i], gone = X[i + 1] - X[i] < .02;
+      front.style.transform = gone ? 'scale(0)' : quad(w, box.h, X[i], T[i], B[i], X[i + 1], T[i + 1], B[i + 1]);
+      if (back) back.style.transform = gone ? 'scale(0)' : quad(w, box.h, X[i], T[i] - rim(T, i), B[i] + rim(B, i), X[i + 1], T[i + 1] - rim(T, i + 1), B[i + 1] + rim(B, i + 1));
+    }
+  }
+
+  function genie(paneEl, targetEl, { host, reverse = false, duration = 230 } = {}) {
+    return new Promise(resolve => {
+      let fx = null, raf = 0, timer = 0, done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        cancelAnimationFrame(raf);
+        clearTimeout(timer);
+        if (reverse && paneEl) paneEl.style.removeProperty('visibility');
+        if (fx) fx.over.remove();
+        if (paneEl && running.get(paneEl) === finish) running.delete(paneEl);
+        resolve();
+      };
+      try {
+        running.get(paneEl)?.();
+        running.set(paneEl, finish);
+        const box = host.offsetWidth && paneEl.isConnected ? localRect(paneEl, host) : null;
+        if (!box || !(box.w > 1 && box.h > 1)) return finish();
+        const row = targetEl && targetEl.isConnected ? targetRect(targetEl, host) : null;
+        const fade = matchMedia('(prefers-reduced-motion: reduce)').matches || !row || row.w < 1 || row.h < 8 || row.r >= box.r;
+        const ms = fade ? 120 : Math.max(1, duration);
+
+        fx = build(paneEl, box, host, fade ? 1 : clamp(Math.round(box.w / STRIP), 24, 60));
+        const render = p => {
+          const t = reverse ? 1 - p : p;
+          if (!fade) return draw(fx, box, row, t);
+          fx.parts[0].front.style.transform = `translate(${box.l}px,${box.t}px)`;
+          fx.parts[0].front.style.opacity = 1 - t;
+        };
+        render(0);
+        paneEl.style.visibility = 'hidden';
+
+        // The clock starts on the second frame, so the cost of building the strips does not eat the motion.
+        let start = null, frames = 0;
+        const step = now => {
+          if (done) return;
+          try {
+            const held = genie.debugT;
+            if (typeof held === 'number') { start = now - held * ms; render(clamp(held)); }
+            else {
+              if (++frames >= 2 && start === null) start = now;
+              const p = start === null ? 0 : clamp((now - start) / ms);
+              if (p >= 1) return finish();
+              render(p);
+            }
+            raf = requestAnimationFrame(step);
+          } catch { finish(); }
+        };
+        raf = requestAnimationFrame(step);
+        // Hidden tabs get no frames; this still ends the run.
+        const guard = () => { typeof genie.debugT === 'number' ? timer = setTimeout(guard, ms + 400) : finish(); };
+        timer = setTimeout(guard, ms + 400);
+      } catch { finish(); }
+    });
+  }
+  genie.debugT = null;
+  window.genie = genie;
+})();
+
+headerDrag({container:$('#chats'),host:$('#board'),
+  onReorder(a,b){const f=panes[focus];panes.splice(b,0,panes.splice(a,1)[0]);W.splice(b,0,W.splice(a,1)[0]);focus=panes.indexOf(f);render();$$('#chats header')[b]?.focus({preventScroll:true})},
+  onDoubleClick(i){minimize(i)}});
+
+/* ---- scene ---- */
+let c='';for(let r=1;r<15;r++){let d='';for(let a=0;a<=360;a+=6){const t=a*Math.PI/180,k=r*62*(1+.16*Math.sin(3*t+r*.35)+.1*Math.cos(5*t-r*.2));d+=(a?'L':'M')+(930+k*1.25*Math.cos(t)).toFixed(0)+' '+(420+k*.85*Math.sin(t)).toFixed(0)}c+=`<path d="${d}Z"/>`}$('#wall').innerHTML=c;
+new ResizeObserver(([e])=>{$('#board').style.transform=`scale(${e.contentRect.width/1440})`}).observe($('#frame'));
+try{const k=JSON.parse(localStorage.getItem('look'));if(k){({theme,tname,gap,rad}=k);$('#r-gap').value=gap;$('#r-rad').value=rad}}catch{}
+paint();render();
+</script>
+</body>
+</html>
