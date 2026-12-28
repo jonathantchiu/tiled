@@ -2,7 +2,7 @@ import type { Engine } from './engine.ts'
 
 export type Level = 'low' | 'high'
 export type Decision = 'once' | 'reject'
-export type Permission = { id: string; sessionID: string; action: string; resources: string[]; message?: string }
+export type Permission = { id: string; sessionID: string; action: string; resources: string[]; metadata?: Record<string, unknown>; message?: string }
 export type EngineEvent = { type: string; data: any }
 
 export class Api {
