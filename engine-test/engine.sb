@@ -1,0 +1,8 @@
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath (param "ROOT")) (literal "/dev/null") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
+(deny file-read-data (subpath (param "USERHOME")))
+(allow file-read-data (subpath (param "ROOT")))
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*") (remote unix-socket))
