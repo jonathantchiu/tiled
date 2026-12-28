@@ -23,6 +23,10 @@ pub enum ModelError {
     NoLmStudio,
     NotDownloaded(String),
     LowMemory(Memory),
+    /// This other chat is working with another model, and only one fits in memory.
+    OtherModel { session: String, model: String },
+    /// The chat's folder is gone.
+    NoFolder,
     Failed(String),
 }
 

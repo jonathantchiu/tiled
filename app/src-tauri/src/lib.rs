@@ -70,7 +70,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app::hello,
+            app::sessions,
             app::start,
+            app::open,
             app::send,
             app::answer,
             app::stop,
@@ -78,7 +80,7 @@ pub fn run() {
             app::shorten,
             app::undo_list,
             app::undo,
-            app::leave,
+            app::relocate,
             app::pick_folder,
             app::open_link,
             app::memory,

@@ -879,3 +879,55 @@ async fn sessions_of_others_are_not_opened() {
     s.fake.state.lock().unwrap().info["metadata"] = Value::Null;
     assert!(open("ses_1").await.is_err());
 }
+
+/// Another chat in the same folder, with an engine of its own.
+async fn neighbor(s: &Setup) -> (Fake, Chat, UnboundedReceiver<E>) {
+    let fake = Fake::named("ses_2", s.store.clone(), "a.txt").await;
+    let (tx, events) = unbounded_channel();
+    let start = Start { title: "other".into(), dir: Some(s.dir.clone()), model: "muse".into(), level: Level::High };
+    let chat = Chat::start(Api::new(&fake.url, "pw"), start, s.shared.clone(), tx).await.unwrap();
+    (fake, chat, events)
+}
+
+#[tokio::test]
+async fn undo_waits_for_another_chat_in_the_same_folder() {
+    let mut s = setup().await;
+    s.change().await;
+    let (fake, other, mut events) = neighbor(&s).await;
+    other.send("work").await.unwrap();
+    let list = s.chat.undo_list().await.unwrap();
+    assert!(s.chat.undo(list.clone()).await.unwrap_err().contains("Another chat"));
+    assert_eq!(fs::read_to_string(s.dir.join("a.txt")).unwrap(), "blue");
+    fake.finish();
+    while !matches!(events.recv().await.unwrap(), E::Ended { .. }) {}
+    s.chat.undo(list).await.unwrap();
+    assert_eq!(fs::read_to_string(s.dir.join("a.txt")).unwrap(), "red");
+}
+
+#[tokio::test]
+async fn two_chats_changing_one_folder_are_warned_about() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    assert_eq!(s.asked("p1").await.warning, None);
+    s.chat.answer("p1", Answer::AllowEdits).await.unwrap();
+
+    let (fake, other, mut events) = neighbor(&s).await;
+    other.send("work").await.unwrap();
+    fake.edit("q1", "b.txt");
+    let warning = loop {
+        if let E::Ask { ask } = events.recv().await.unwrap() {
+            break ask.warning.unwrap();
+        }
+    };
+    assert!(warning.contains("Another chat is changing files"), "{warning}");
+    other.answer("q1", Answer::Allow).await.unwrap();
+
+    // Edits were allowed in the first chat, but not together with someone else's.
+    s.fake.edit("p2", "a.txt");
+    assert!(s.asked("p2").await.warning.unwrap().contains("Another chat"));
+    other.leave();
+    sleep(Duration::from_millis(300)).await;
+    s.fake.edit("p3", "a.txt");
+    assert_eq!(s.replied(2).await[1].body["decision"], "once");
+}

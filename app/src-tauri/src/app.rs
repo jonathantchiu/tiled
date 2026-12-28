@@ -1,7 +1,8 @@
 //! What the page can ask for, and everything that must be stopped when the app quits.
 use crate::{
     api::Api,
-    chat::{Answer, Chat, ChatEvent, Level, Shared, Start},
+    chat::{self, Answer, Chat, ChatEvent, Level, Opened, Shared, Start},
+    chats::Chats,
     engine::{Engine, Paths},
     models::{self, Memory, ModelError, Models},
     theme::Theme,
@@ -9,12 +10,9 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering::SeqCst},
-    },
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
@@ -23,50 +21,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// The last theme that was valid, so a typing mistake never leaves the app unstyled.
 pub struct CurrentTheme(pub Mutex<(Theme, Option<String>)>);
-
-#[derive(Clone)]
-struct Current {
-    chat: Arc<Chat>,
-    model: String,
-}
-
-/// The open chat. Every start and every leaving gets a new number, and only the newest one counts.
-struct Slot<T>(Mutex<(u64, Option<T>)>);
-
-impl<T> Default for Slot<T> {
-    fn default() -> Slot<T> {
-        Slot(Mutex::new((0, None)))
-    }
-}
-
-impl<T: Clone> Slot<T> {
-    fn number(&self) -> u64 {
-        self.0.lock().unwrap().0
-    }
-    fn get(&self) -> Option<T> {
-        self.0.lock().unwrap().1.clone()
-    }
-    /// Empties it. Returns the new number and what was there.
-    fn clear(&self) -> (u64, Option<T>) {
-        let mut slot = self.0.lock().unwrap();
-        slot.0 += 1;
-        (slot.0, slot.1.take())
-    }
-    /// Gives the value back when something newer has happened since `number`.
-    fn put(&self, number: u64, value: T) -> Result<(), T> {
-        let mut slot = self.0.lock().unwrap();
-        if slot.0 != number {
-            return Err(value);
-        }
-        slot.1 = Some(value);
-        Ok(())
-    }
-    fn change(&self, change: impl FnOnce(&mut T)) {
-        if let Some(value) = self.0.lock().unwrap().1.as_mut() {
-            change(value);
-        }
-    }
-}
 
 /// None when the person stopped or left before the work was done.
 async fn unless_stopped<T>(stops: &mut watch::Receiver<u64>, work: impl Future<Output = T>) -> Option<T> {
@@ -77,52 +31,14 @@ async fn unless_stopped<T>(stops: &mut watch::Receiver<u64>, work: impl Future<O
     (!stops.has_changed().unwrap_or(true)).then_some(done)
 }
 
-/// Keeps the Mac awake while the model works, but not while it waits for the person.
-/// Sleep would cut off the reply. The screen may still turn off.
-#[derive(Default)]
-struct Awake(Mutex<Option<Child>>);
-
-impl Awake {
-    fn follow(&self, event: &ChatEvent) {
-        match event {
-            ChatEvent::Reading | ChatEvent::Answered { .. } | ChatEvent::Background { .. } => {
-                let mut kept = self.0.lock().unwrap();
-                if kept.is_none() {
-                    // It also ends by itself when this app is gone.
-                    let app = std::process::id().to_string();
-                    *kept = Command::new("/usr/bin/caffeinate").args(["-i", "-w", &app]).stdin(Stdio::null()).spawn().ok();
-                }
-            }
-            ChatEvent::Ask { .. } | ChatEvent::Ended { .. } => self.release(),
-            _ => {}
-        }
-    }
-    fn release(&self) {
-        if let Some(mut child) = self.0.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-    #[cfg(test)]
-    fn pid(&self) -> Option<u32> {
-        self.0.lock().unwrap().as_ref().map(Child::id)
-    }
-}
-
-const IDLE: u8 = 0;
-const REPLYING: u8 = 1;
-const SHORTENING: u8 = 2;
-
 pub struct App {
-    shared: Shared,
     paths: Paths,
+    shared: Shared,
     models: Arc<Models>,
     engine: tokio::sync::Mutex<Option<Engine>>,
-    current: Slot<Current>,
-    activity: AtomicU8,
-    awake: Awake,
-    /// Grows with every stop, to give up on a message or an answer that waits for its model.
-    stops: watch::Sender<u64>,
+    chats: Chats,
+    /// Chats are opened one at a time, so that none is opened twice.
+    opening: tokio::sync::Mutex<()>,
 }
 
 type Outcome<T> = Result<T, ModelError>;
@@ -131,17 +47,20 @@ fn failed(e: impl ToString) -> ModelError {
     ModelError::Failed(e.to_string())
 }
 
+/// The page has its own answer to a missing folder.
+fn refused(why: String) -> ModelError {
+    if why == chat::NO_FOLDER { ModelError::NoFolder } else { ModelError::Failed(why) }
+}
+
 impl App {
     pub fn new(paths: Paths) -> App {
         App {
-            models: Arc::new(Models::new(&paths.home)),
             shared: Shared::new(&paths.data),
+            models: Arc::new(Models::new(&paths.home)),
             paths,
             engine: Default::default(),
-            current: Default::default(),
-            activity: Default::default(),
-            awake: Default::default(),
-            stops: watch::channel(0).0,
+            chats: Default::default(),
+            opening: Default::default(),
         }
     }
 
@@ -155,11 +74,7 @@ impl App {
         Ok(Api::of(engine.as_ref().unwrap()))
     }
 
-    fn current(&self) -> Outcome<Current> {
-        self.current.get().ok_or_else(|| failed("There is no open chat."))
-    }
-
-    /// Loads a model. False when the person stopped or left first.
+    /// Loads a model. False when the person stopped first.
     async fn load(&self, stops: &mut watch::Receiver<u64>, model: String, anyway: bool) -> Outcome<bool> {
         let models = self.models.clone();
         // Runs on its own: stopping only stops the waiting, and the model is ready for the next message.
@@ -170,21 +85,62 @@ impl App {
         }
     }
 
-    /// Ends the current chat. Returns the number for the next one.
-    fn leave(&self) -> u64 {
-        let (number, old) = self.current.clear();
-        self.stops.send_modify(|n| *n += 1);
-        self.activity.store(IDLE, SeqCst);
-        self.awake.release();
-        if let Some(old) = old {
-            old.chat.leave(); // an answer that waits for its model may still hold it
+    /// Passes on what the chat reports, together with its session, until it is replaced or forgotten.
+    fn add(&self, handle: &AppHandle, chat: Chat, model: String, mut events: mpsc::UnboundedReceiver<ChatEvent>) -> Arc<Chat> {
+        let (handle, session) = (handle.clone(), chat.session().to_string());
+        let chat = Arc::new(chat);
+        let number = self.chats.put(&session, chat.clone(), model);
+        tauri::async_runtime::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if !handle.state::<App>().chats.follow(&session, number, &event) {
+                    break;
+                }
+                let _ = handle.emit("chat", (&session, event));
+            }
+        });
+        chat
+    }
+
+    async fn open(&self, handle: &AppHandle, session: &str) -> Outcome<(Arc<Chat>, Opened)> {
+        if let Some(old) = self.chats.get(session) {
+            old.leave();
         }
-        number
+        let (out, events) = mpsc::unbounded_channel();
+        let (chat, opened) = Chat::open(self.api().await.map_err(failed)?, session, self.shared.clone(), out).await.map_err(failed)?;
+        Ok((self.add(handle, chat, opened.model.clone(), events), opened))
+    }
+
+    /// An opened chat. If its engine has stopped, it goes on with a new one.
+    async fn chat(&self, handle: &AppHandle, session: &str) -> Outcome<Arc<Chat>> {
+        let _one = self.opening.lock().await;
+        let chat = self.chats.get(session).ok_or_else(|| failed("This chat is not open."))?;
+        if chat.runs_on(&self.api().await.map_err(failed)?) {
+            return Ok(chat);
+        }
+        Ok(self.open(handle, session).await?.0)
+    }
+
+    /// Stops every reply and forgets the chats. Waits a moment, so that half-written text is saved.
+    async fn leave_all(&self) {
+        self.chats.stop_all();
+        let stops: Vec<_> = self.chats.working().into_iter().map(|chat| tauri::async_runtime::spawn(async move { chat.stop().await })).collect();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for stop in stops {
+                let _ = stop.await;
+            }
+            while !self.chats.working().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        for chat in self.chats.clear() {
+            chat.leave(); // an answer that waits for its model may still hold it
+        }
     }
 
     /// Stops the engine, unloads the model, and stops LM Studio's server if this app started it.
     async fn close(&self) {
-        self.leave();
+        self.leave_all().await;
         if let Some(engine) = self.engine.lock().await.take() {
             engine.stop().await;
         }
@@ -200,115 +156,143 @@ pub struct Hello {
     home: PathBuf,
 }
 
+/// Called first by every newly loaded page. It knows of no chats, so none may go on unseen.
 #[tauri::command]
-pub fn hello(app: State<App>, current: State<CurrentTheme>) -> Hello {
+pub async fn hello(app: State<'_, App>, current: State<'_, CurrentTheme>) -> Result<Hello, ()> {
+    app.leave_all().await;
     let (theme, theme_error) = current.0.lock().unwrap().clone();
-    Hello { theme, theme_error, home: app.paths.home.clone() }
+    Ok(Hello { theme, theme_error, home: app.paths.home.clone() })
+}
+
+#[derive(Serialize)]
+pub struct Session {
+    id: String,
+    title: String,
+    dir: Option<PathBuf>,
+    used: u64,
+}
+
+/// The saved chats, the one used last first.
+#[tauri::command]
+pub async fn sessions(app: State<'_, App>) -> Outcome<Vec<Session>> {
+    let all = app.api().await.map_err(failed)?.sessions().await.map_err(failed)?;
+    // Without a message there is nothing to go on with. Without a note, the session is not from this app.
+    let mut saved: Vec<Session> = all.into_iter().filter_map(|s| Some(Session { dir: s.folder?, used: s.used?, id: s.id, title: s.title })).collect();
+    saved.sort_by_key(|s| std::cmp::Reverse(s.used));
+    Ok(saved)
+}
+
+fn real_folder(dir: &Path) -> Outcome<PathBuf> {
+    let real = dir.canonicalize().map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+    if real.is_dir() { Ok(real) } else { Err(failed(format!("{} is not a folder.", dir.display()))) }
+}
+
+#[derive(Serialize)]
+pub struct Started {
+    session: String,
+    dir: Option<PathBuf>,
 }
 
 #[tauri::command]
-pub async fn start(handle: AppHandle, app: State<'_, App>, start: Start) -> Outcome<Option<PathBuf>> {
-    let number = app.leave();
-    let dir = match &start.dir {
-        Some(dir) => {
-            let dir = dir.canonicalize().map_err(|e| failed(format!("{}: {e}", dir.display())))?;
-            if !dir.is_dir() {
-                return Err(failed(format!("{} is not a folder.", dir.display())));
-            }
-            Some(dir)
-        }
-        None => None,
-    };
-    let model = start.model.clone();
-    let (out, mut events) = mpsc::unbounded_channel();
+pub async fn start(handle: AppHandle, app: State<'_, App>, mut start: Start) -> Outcome<Started> {
+    start.dir = start.dir.map(|dir| real_folder(&dir)).transpose()?;
+    let (model, dir) = (start.model.clone(), start.dir.clone());
+    let (out, events) = mpsc::unbounded_channel();
     let chat = Chat::start(app.api().await.map_err(failed)?, start, app.shared.clone(), out).await.map_err(failed)?;
-    tauri::async_runtime::spawn(async move {
-        while let Some(event) = events.recv().await {
-            let app = handle.state::<App>();
-            if app.current.number() != number {
-                break;
-            }
-            app.awake.follow(&event);
-            match event {
-                // The engine can also go on by itself after a turn has ended.
-                ChatEvent::Reading => app.activity.store(REPLYING, SeqCst),
-                ChatEvent::Ended { .. } => app.activity.store(IDLE, SeqCst),
-                // A reply can also be shortened midway, and then goes on.
-                ChatEvent::Shortened => drop(app.activity.compare_exchange(SHORTENING, IDLE, SeqCst, SeqCst)),
-                _ => {}
-            }
-            let _ = handle.emit("chat", event);
-        }
-    });
-    let current = Current { chat: Arc::new(chat), model };
-    app.current.put(number, current).map_err(|_| failed("Another chat was opened in the meantime."))?;
-    Ok(dir)
+    Ok(Started { session: app.add(&handle, chat, model, events).session().into(), dir })
+}
+
+/// Goes on with a saved chat.
+#[tauri::command]
+pub async fn open(handle: AppHandle, app: State<'_, App>, session: String) -> Outcome<Opened> {
+    let _one = app.opening.lock().await;
+    Ok(app.open(&handle, &session).await?.1)
 }
 
 /// Makes sure the chat's model is loaded, then sends. False when it was stopped first.
 #[tauri::command]
-pub async fn send(app: State<'_, App>, text: String, anyway: bool) -> Outcome<bool> {
-    let mut stops = app.stops.subscribe();
-    let Current { chat, model } = app.current()?;
-    if !app.load(&mut stops, model, anyway).await? {
-        return Ok(false);
+pub async fn send(handle: AppHandle, app: State<'_, App>, session: String, text: String, anyway: bool) -> Outcome<bool> {
+    let not_open = || failed("This chat is not open.");
+    let mut stops = app.chats.stops(&session).ok_or_else(not_open)?;
+    let chat = app.chat(&handle, &session).await?;
+    let model = app.chats.model(&session).ok_or_else(not_open)?;
+    app.chats.claim(&session, false)?;
+    let sent = match app.load(&mut stops, model, anyway).await {
+        Ok(true) => chat.send(&text).await.map(|()| true).map_err(refused),
+        other => other,
+    };
+    if !matches!(sent, Ok(true)) {
+        app.chats.release(&session);
     }
-    app.activity.store(REPLYING, SeqCst);
-    chat.send(&text).await.map_err(|e| {
-        app.activity.store(IDLE, SeqCst);
-        failed(e)
-    })?;
-    Ok(true)
+    sent
 }
 
 #[tauri::command]
-pub async fn answer(app: State<'_, App>, id: String, answer: Answer) -> Outcome<()> {
-    let mut stops = app.stops.subscribe();
-    let Current { chat, model } = app.current()?;
+pub async fn answer(app: State<'_, App>, session: String, id: String, answer: Answer) -> Outcome<()> {
+    let gone = || failed("This request is no longer waiting.");
+    let mut stops = app.chats.stops(&session).ok_or_else(gone)?;
+    let (chat, model) = app.chats.get(&session).zip(app.chats.model(&session)).ok_or_else(gone)?;
+    if !app.chats.is_working(&session) {
+        return Err(gone());
+    }
     // The model unloads after 10 idle minutes, and an answer can take longer than that.
     if answer != Answer::Deny(None) && !app.load(&mut stops, model, true).await? {
-        return Err(failed("This request is no longer waiting."));
+        return Err(gone());
     }
     chat.answer(&id, answer).await.map_err(failed)
 }
 
 #[tauri::command]
-pub async fn stop(app: State<'_, App>) -> Outcome<()> {
-    app.stops.send_modify(|n| *n += 1);
-    app.current()?.chat.stop().await.map_err(failed)
+pub async fn stop(app: State<'_, App>, session: String) -> Outcome<()> {
+    app.chats.stop(&session);
+    match app.chats.get(&session) {
+        Some(chat) => chat.stop().await.map_err(failed),
+        None => Ok(()),
+    }
 }
 
 #[tauri::command]
-pub async fn set_model(app: State<'_, App>, model: String, level: Level) -> Outcome<()> {
-    app.current()?.chat.set_model(&model, level).await.map_err(failed)?;
-    app.current.change(|current| current.model = model);
+pub async fn set_model(handle: AppHandle, app: State<'_, App>, session: String, model: String, level: Level) -> Outcome<()> {
+    let chat = app.chat(&handle, &session).await?;
+    if app.chats.is_working(&session) {
+        return Err(failed("Wait until the reply is finished, or stop it."));
+    }
+    chat.set_model(&model, level).await.map_err(failed)?;
+    app.chats.set_model(&session, model);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn shorten(app: State<'_, App>) -> Outcome<()> {
-    let Current { chat, model } = app.current()?;
-    app.models.load(&model, true).await?;
-    app.activity.store(SHORTENING, SeqCst);
-    chat.shorten().await.map_err(|e| {
-        app.activity.store(IDLE, SeqCst);
-        failed(e)
-    })
+pub async fn shorten(handle: AppHandle, app: State<'_, App>, session: String) -> Outcome<()> {
+    let chat = app.chat(&handle, &session).await?;
+    let model = app.chats.model(&session).unwrap_or_default();
+    app.chats.claim(&session, true)?;
+    let begun = match app.models.load(&model, true).await {
+        Ok(()) => chat.shorten().await.map_err(failed),
+        Err(e) => Err(e),
+    };
+    if begun.is_err() {
+        app.chats.release(&session);
+    }
+    begun
 }
 
 #[tauri::command]
-pub async fn undo_list(app: State<'_, App>) -> Outcome<Vec<Change>> {
-    app.current()?.chat.undo_list().await.map_err(failed)
+pub async fn undo_list(handle: AppHandle, app: State<'_, App>, session: String) -> Outcome<Vec<Change>> {
+    app.chat(&handle, &session).await?.undo_list().await.map_err(failed)
 }
 
 #[tauri::command]
-pub async fn undo(app: State<'_, App>, expected: Vec<Change>) -> Outcome<()> {
-    app.current()?.chat.undo(expected).await.map_err(failed)
+pub async fn undo(handle: AppHandle, app: State<'_, App>, session: String, expected: Vec<Change>) -> Outcome<()> {
+    app.chat(&handle, &session).await?.undo(expected).await.map_err(failed)
 }
 
+/// Lets a chat go on in the folder the person chose, after its own was moved or deleted.
 #[tauri::command]
-pub fn leave(app: State<App>) {
-    app.leave();
+pub async fn relocate(handle: AppHandle, app: State<'_, App>, session: String, dir: PathBuf) -> Outcome<PathBuf> {
+    let dir = real_folder(&dir)?;
+    app.chat(&handle, &session).await?.relocate(dir.clone()).await.map_err(failed)?;
+    Ok(dir)
 }
 
 #[tauri::command]
@@ -339,11 +323,13 @@ pub async fn memory() -> Memory {
 /// Quits, but asks first while a chat is working.
 pub fn quit(handle: &AppHandle) {
     let handle = handle.clone();
-    if handle.state::<App>().activity.load(SeqCst) == IDLE {
-        return handle.exit(0);
-    }
+    let question = match handle.state::<App>().chats.working().len() {
+        0 => return handle.exit(0),
+        1 => "A chat is still working. Quitting stops it.".to_string(),
+        n => format!("{n} chats are still working. Quitting stops them."),
+    };
     let buttons = MessageDialogButtons::OkCancelCustom("Stop and quit".into(), "Keep running".into());
-    let question = handle.dialog().message("A chat is still working. Quitting stops it.").title("Quit?").buttons(buttons);
+    let question = handle.dialog().message(question).title("Quit?").buttons(buttons);
     question.show(move |yes| {
         if yes {
             handle.exit(0);
@@ -366,19 +352,6 @@ pub fn close(handle: &AppHandle) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_chat_that_starts_late_does_not_replace_a_newer_one() {
-        let slot = Slot::default();
-        let first = slot.clear().0;
-        let second = slot.clear().0;
-        assert!(slot.put(second, "second").is_ok());
-        assert_eq!(slot.put(first, "first"), Err("first"));
-        assert_eq!(slot.get(), Some("second"));
-        assert_eq!(slot.clear().1, Some("second"));
-        assert_eq!(slot.get(), None);
-        assert_eq!(slot.put(second, "second"), Err("second"), "left while it was starting");
-    }
-
     #[tokio::test]
     async fn work_that_was_stopped_gives_no_result() {
         let (stop, mut stops) = watch::channel(0);
@@ -391,21 +364,5 @@ mod tests {
         stops.borrow_and_update();
         stop.send_modify(|n| *n += 1);
         assert_eq!(unless_stopped(&mut stops, std::future::pending::<u8>()).await, None);
-    }
-
-    #[test]
-    fn the_mac_stays_awake_only_while_the_model_works() {
-        let awake = Awake::default();
-        let ask = || ChatEvent::Answered { id: "p".into(), allowed: true };
-        awake.follow(&ChatEvent::Reading);
-        let pid = awake.pid().unwrap();
-        awake.follow(&ask());
-        assert_eq!(awake.pid(), Some(pid), "one is enough");
-        std::thread::sleep(Duration::from_millis(300));
-        let kept = Command::new("/usr/bin/pmset").args(["-g", "assertions"]).output().unwrap();
-        assert!(String::from_utf8_lossy(&kept.stdout).contains(&format!("pid {pid}(caffeinate)")));
-        awake.follow(&ChatEvent::Ended { outcome: crate::chat::Outcome::Done, error: None });
-        assert_eq!(awake.pid(), None);
-        assert!(crate::engine::identify(pid as i32).is_none(), "still running");
     }
 }

@@ -361,3 +361,38 @@ async fn a_missing_folder_can_be_chosen_again() {
     let o = w.restart(false).await;
     assert_eq!((o.dir, o.blocked), (Some(new), None));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_chats_work_at_once_without_mixing() {
+    let write = |file: &str| call("write", json!({ "path": file, "content": "x" }));
+    let mut w = world(false, vec![write("one.txt"), write("two.txt"), say("Two is done."), say("One is done.")]).await;
+    let (tx, mut events) = unbounded_channel();
+    let start = Start { title: "two".into(), dir: Some(w.base.join("other")), model: "qwen4-35b-a3b-uncensored-heretic-v3".into(), level: Level::Low };
+    let other = Chat::start(w.api.clone(), start, Shared::new(&w.paths.data), tx).await.unwrap();
+    w.chat.send("one").await.unwrap();
+    let first = loop {
+        if let E::Ask { ask } = w.next().await {
+            break ask;
+        }
+    };
+    other.send("two").await.unwrap();
+    let mut seen = vec![];
+    loop {
+        let event = timeout(Duration::from_secs(30), events.recv()).await.unwrap().unwrap();
+        seen.push(event.clone());
+        match event {
+            E::Ask { ask } => {
+                assert!(other.answer(&first.id, Answer::Allow).await.is_err(), "answered for the other chat");
+                other.answer(&ask.id, Answer::Allow).await.unwrap();
+            }
+            E::Ended { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(shown(&seen).contains("Two is done.") && !shown(&seen).contains("one.txt"), "{seen:#?}");
+    assert!(w.base.join("other/two.txt").exists() && !w.dir.join("one.txt").exists());
+    w.chat.answer(&first.id, Answer::Allow).await.unwrap();
+    let t = w.follow(Answer::Allow).await;
+    assert!(shown(&t.seen).contains("One is done.") && !shown(&t.seen).contains("two.txt"), "{:#?}", t.seen);
+    assert!(w.dir.join("one.txt").exists());
+}
