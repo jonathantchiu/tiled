@@ -1,7 +1,7 @@
 //! What the page can ask for, and everything that must be stopped when the app quits.
 use crate::{
     api::Api,
-    chat::{Answer, Chat, ChatEvent, Level, Start},
+    chat::{Answer, Chat, ChatEvent, Level, Shared, Start},
     engine::{Engine, Paths},
     models::{self, Memory, ModelError, Models},
     theme::Theme,
@@ -114,6 +114,7 @@ const REPLYING: u8 = 1;
 const SHORTENING: u8 = 2;
 
 pub struct App {
+    shared: Shared,
     paths: Paths,
     models: Arc<Models>,
     engine: tokio::sync::Mutex<Option<Engine>>,
@@ -134,6 +135,7 @@ impl App {
     pub fn new(paths: Paths) -> App {
         App {
             models: Arc::new(Models::new(&paths.home)),
+            shared: Shared::new(&paths.data),
             paths,
             engine: Default::default(),
             current: Default::default(),
@@ -219,7 +221,7 @@ pub async fn start(handle: AppHandle, app: State<'_, App>, start: Start) -> Outc
     };
     let model = start.model.clone();
     let (out, mut events) = mpsc::unbounded_channel();
-    let chat = Chat::start(app.api().await.map_err(failed)?, start, app.paths.data.join("undo"), out).await.map_err(failed)?;
+    let chat = Chat::start(app.api().await.map_err(failed)?, start, app.shared.clone(), out).await.map_err(failed)?;
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {
             let app = handle.state::<App>();

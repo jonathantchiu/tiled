@@ -2,8 +2,9 @@
 use app_lib::{
     api::Api,
     ask::Ask,
-    chat::{Answer, Chat, ChatEvent as E, Level, Outcome, Start},
+    chat::{Answer, Chat, Blocked, ChatEvent as E, Level, Opened, Outcome, Shared, Start},
     engine::{Engine, Paths},
+    history::Past,
 };
 use serde_json::{Value, json};
 use std::{
@@ -27,12 +28,17 @@ struct Script {
     steps: VecDeque<Value>,
     /// The tools of every request that had any.
     tools: Vec<Vec<String>>,
+    /// Everything the model was sent in the last of those requests.
+    sent: String,
+    /// Requests without tools: the engine asking for a title.
+    untitled: u32,
 }
 
 struct World {
     _temp: tempfile::TempDir,
     base: PathBuf,
     dir: PathBuf,
+    paths: Paths,
     script: Arc<Mutex<Script>>,
     engine: Engine,
     api: Api,
@@ -62,10 +68,14 @@ async fn answer(mut socket: TcpStream, script: Arc<Mutex<Script>>) {
     };
     let names = |tools: &Vec<Value>| tools.iter().map(|t| t["function"]["name"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
     let step = match body["tools"].as_array().filter(|t| !t.is_empty()) {
-        None => say("Title"),
+        None => {
+            script.lock().unwrap().untitled += u32::from(body["messages"].is_array());
+            say("Title")
+        }
         Some(tools) => {
             let mut s = script.lock().unwrap();
             s.tools.push(names(tools));
+            s.sent = body["messages"].to_string();
             s.steps.pop_front().unwrap_or(say("Done."))
         }
     };
@@ -123,12 +133,13 @@ async fn world(repository: bool, steps: Vec<Value>) -> World {
     let replace = format!("/usr/bin/sed -i '' 's/127.0.0.1:1234/127.0.0.1:{port}/' \"$XDG_CONFIG_HOME/opencode/opencode.json\"");
     fs::write(&program, format!("#!/bin/sh\n{replace}\nexec '{}' \"$@\"\n", real.display())).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    let engine = Engine::start(&Paths { data: base.join("data"), engine: program, home: base.join("home") }).await.unwrap();
+    let paths = Paths { data: base.join("data"), engine: program, home: base.join("home") };
+    let engine = Engine::start(&paths).await.unwrap();
     let api = Api::of(&engine);
     let (tx, events) = unbounded_channel();
-    let start = Start { dir: Some(dir.clone()), model: "qwen4-35b-a3b-uncensored-heretic-v3".into(), level: Level::Low };
-    let chat = Chat::start(api.clone(), start, base.join("data/undo"), tx).await.unwrap();
-    World { _temp: temp, base, dir, script, engine, api, chat, events }
+    let start = Start { title: "test".into(), dir: Some(dir.clone()), model: "qwen4-35b-a3b-uncensored-heretic-v3".into(), level: Level::Low };
+    let chat = Chat::start(api.clone(), start, Shared::new(base.join("data")), tx).await.unwrap();
+    World { _temp: temp, base, dir, paths, script, engine, api, chat, events }
 }
 
 struct Turn {
@@ -160,6 +171,27 @@ impl World {
     async fn turn(&mut self, reply: Answer) -> Turn {
         self.chat.send("go").await.unwrap();
         self.follow(reply).await
+    }
+    /// Starts a new engine and opens the chat again, as after a restart of the app.
+    async fn restart(&mut self, kill: bool) -> Opened {
+        if kill {
+            let running: app_lib::engine::Running = serde_json::from_slice(&fs::read(app_lib::engine::running_file(&self.paths.data)).unwrap()).unwrap();
+            assert!(Command::new("/bin/kill").args(["-9", "--", &format!("-{}", running.engine.pid)]).status().unwrap().success());
+        } else {
+            self.chat.leave();
+            sleep(Duration::from_millis(500)).await;
+        }
+        let session = self.chat.session().to_string();
+        self.engine = Engine::start(&self.paths).await.unwrap();
+        self.api = Api::of(&self.engine);
+        assert!(!self.chat.runs_on(&self.api));
+        let (tx, events) = unbounded_channel();
+        let (chat, opened) = Chat::open(self.api.clone(), &session, Shared::new(&self.paths.data), tx).await.unwrap();
+        (self.chat, self.events) = (chat, events);
+        opened
+    }
+    fn sent(&self) -> String {
+        self.script.lock().unwrap().sent.clone()
     }
     fn read(&self, file: &str) -> String {
         fs::read_to_string(self.base.join(file)).unwrap_or_default()
@@ -259,4 +291,73 @@ async fn a_chat_that_was_moved_anyway_allows_nothing() {
     assert_eq!(t.outcome, Outcome::Failed);
     assert!(!shown(&t.seen).contains("outside"), "{:#?}", t.seen);
     assert!(w.dir.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_goes_on_after_the_engine_restarts() {
+    let steps = vec![
+        call("write", json!({ "path": "a.txt", "content": "changed" })),
+        say("The word is walnut."),
+        call("read", json!({ "path": "../other/a.txt" })),
+        say("I read it."),
+    ];
+    let mut w = world(false, steps).await;
+    w.chat.send("Remember walnut").await.unwrap();
+    assert_eq!(w.follow(Answer::AllowEdits).await.outcome, Outcome::Done);
+    let o = w.restart(false).await;
+    assert_eq!((o.title.as_str(), o.dir.as_ref(), o.level, o.blocked), ("test", Some(&w.dir), Level::Low, None));
+    assert_eq!(o.past[0], Past::You { text: "Remember walnut".into() });
+    assert!(matches!(&o.past[1], Past::Tool { name, ok: true, .. } if name == "write"), "{:#?}", o.past);
+    assert!(matches!(&o.past[2], Past::Text { text, .. } if text == "The word is walnut."), "{:#?}", o.past);
+    assert!(matches!(&o.past[3..], [Past::Undo { undone: false, changes }] if changes[0].path == "a.txt"), "{:#?}", o.past);
+
+    // The model gets everything again, and what is outside still needs a question.
+    w.chat.send("What was the word?").await.unwrap();
+    let t = w.follow(Answer::Deny(Some("no".into()))).await;
+    assert_eq!(t.asks.len(), 1, "{:#?}", t.seen);
+    assert!(!shown(&t.seen).contains("1: outside"), "{:#?}", t.seen);
+    let sent = w.sent();
+    assert!(sent.contains("Remember walnut") && sent.contains("The word is walnut.") && sent.contains("What was the word?"), "{sent}");
+
+    // The change made before the restart can still be undone.
+    w.chat.undo(w.chat.undo_list().await.unwrap()).await.unwrap();
+    assert_eq!(w.read("project/a.txt"), "precious");
+
+    // Without a title request, every request of the model belongs to a reply.
+    assert_eq!(w.script.lock().unwrap().untitled, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_open_during_a_kill_never_runs() {
+    let steps = vec![call("write", json!({ "path": "new.txt", "content": "x" })), say("Done."), call("read", json!({ "path": "a.txt" })), say("Read.")];
+    let mut w = world(false, steps).await;
+    w.chat.send("go").await.unwrap();
+    while !matches!(w.next().await, E::Ask { .. }) {}
+    let o = w.restart(true).await;
+    assert_eq!(o.past.last(), Some(&Past::CutOff), "{:#?}", o.past);
+    sleep(Duration::from_secs(2)).await;
+    assert!(w.events.try_recv().is_err(), "the engine went on by itself");
+    let t = w.turn(Answer::Deny(None)).await;
+    assert_eq!((t.outcome, t.asks.len()), (Outcome::Done, 0), "{:#?}", t.seen);
+    assert!(w.sent().contains("interrupted"));
+    assert!(!w.dir.join("new.txt").exists());
+    // Reading inside the folder still needs no question.
+    let t = w.turn(Answer::Deny(None)).await;
+    assert!(shown(&t.seen).contains("precious") && t.asks.is_empty(), "{:#?}", t.seen);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_folder_can_be_chosen_again() {
+    let mut w = world(false, vec![say("hi"), call("read", json!({ "path": "a.txt" })), call("read", json!({ "path": "../other/a.txt" })), say("done")]).await;
+    w.turn(Answer::Allow).await;
+    let new = w.base.join("moved");
+    fs::rename(&w.dir, &new).unwrap();
+    assert_eq!(w.restart(false).await.blocked, Some(Blocked::Missing));
+    w.chat.relocate(new.clone()).await.unwrap();
+    assert_eq!(w.api.info(w.chat.session()).await.unwrap().folder, Some(Some(new.clone())));
+    let t = w.turn(Answer::Deny(Some("no".into()))).await;
+    assert_eq!((t.outcome, t.asks.len()), (Outcome::Done, 1), "{:#?}", t.seen);
+    assert!(shown(&t.seen).contains("precious"), "{:#?}", t.seen);
+    let o = w.restart(false).await;
+    assert_eq!((o.dir, o.blocked), (Some(new), None));
 }

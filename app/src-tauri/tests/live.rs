@@ -2,7 +2,7 @@
 use app_lib::{
     api::Api,
     ask::{Ask, Kind},
-    chat::{Answer, Chat, ChatEvent as E, Level, Outcome, Start},
+    chat::{Answer, Chat, ChatEvent as E, Level, Outcome, Shared, Start},
     engine::{Engine, Paths},
     models::{MUSE, Models},
 };
@@ -87,8 +87,8 @@ impl Live {
     async fn start(dir: Option<&Path>) -> Live {
         let w = world();
         let (tx, events) = unbounded_channel();
-        let start = Start { dir: dir.map(Path::to_path_buf), model: model(), level: Level::Low };
-        Live { chat: Chat::start(w.api.clone(), start, w.base.join("undo"), tx).await.unwrap(), events }
+        let start = Start { title: "test".into(), dir: dir.map(Path::to_path_buf), model: model(), level: Level::Low };
+        Live { chat: Chat::start(w.api.clone(), start, Shared::new(w.base.join("chats")), tx).await.unwrap(), events }
     }
 
     /// What the first message cost to read, without what the model wrote.

@@ -3,7 +3,8 @@ mod common;
 use app_lib::{
     api::Api,
     ask::Kind,
-    chat::{Answer, Chat, ChatEvent as E, Level, Outcome, Start},
+    chat::{Answer, Blocked, Chat, ChatEvent as E, Level, Opened, Outcome, Shared, Start},
+    history::Past,
     undo::{Change, ChangeKind},
 };
 use common::Fake;
@@ -21,6 +22,7 @@ struct Setup {
     events: UnboundedReceiver<E>,
     dir: PathBuf,
     store: PathBuf,
+    shared: Shared,
 }
 
 async fn setup() -> Setup {
@@ -37,9 +39,10 @@ async fn setup_with(folder: bool) -> Setup {
     symlink("../secret.txt", dir.join("link.txt")).unwrap();
     let fake = Fake::start(store.clone(), "a.txt").await;
     let (tx, events) = unbounded_channel();
-    let start = Start { dir: folder.then(|| dir.clone()), model: "muse".into(), level: Level::High };
-    let chat = Chat::start(Api::new(&fake.url, "pw"), start, store.clone(), tx).await.unwrap();
-    Setup { _temp: temp, fake, chat, events, dir, store }
+    let start = Start { title: "fix it".into(), dir: folder.then(|| dir.clone()), model: "muse".into(), level: Level::High };
+    let shared = Shared::new(base.join("data"));
+    let chat = Chat::start(Api::new(&fake.url, "pw"), start, shared.clone(), tx).await.unwrap();
+    Setup { _temp: temp, fake, chat, events, dir, store, shared }
 }
 
 impl Setup {
@@ -58,6 +61,25 @@ impl Setup {
                 _ => panic!("no {what} after {seen:#?}"),
             }
         }
+    }
+    /// Drops the chat and opens it again as after a restart of the app.
+    async fn reopen(&mut self) -> Opened {
+        self.chat.leave();
+        self.shared = Shared::new(self.shared.data.clone());
+        let (tx, events) = unbounded_channel();
+        let (chat, opened) = Chat::open(Api::new(&self.fake.url, "pw"), "ses_1", self.shared.clone(), tx).await.unwrap();
+        (self.chat, self.events) = (chat, events);
+        opened
+    }
+    /// One reply that changes a.txt from red to blue.
+    async fn change(&mut self) {
+        self.chat.send("hi").await.unwrap();
+        self.fake.edit("p1", "a.txt");
+        self.asked("p1").await;
+        self.chat.answer("p1", Answer::Allow).await.unwrap();
+        fs::write(self.dir.join("a.txt"), "blue").unwrap();
+        self.fake.finish();
+        self.ended().await;
     }
     async fn asked(&mut self, id: &str) -> app_lib::ask::Ask {
         match self.until(id, |e| matches!(e, E::Ask { ask } if ask.id == id)).await.pop() {
@@ -102,6 +124,8 @@ async fn a_folder_chat_starts_in_its_folder() {
     let body = &s.fake.requests("/api/session")[0];
     assert_eq!(body["location"]["directory"], s.dir.to_str().unwrap());
     assert_eq!(body["model"], json!({ "providerID": "lmstudio", "id": "muse", "variant": "high" }));
+    assert_eq!((&body["title"], &body["metadata"]), (&json!("fix it"), &json!({ "app": { "folder": s.dir } })));
+    assert!(body["permissions"].is_null());
     s.chat.set_model("qwen", Level::Low).await.unwrap();
     assert_eq!(s.fake.requests("/model")[0]["model"], json!({ "providerID": "lmstudio", "id": "qwen", "variant": "low" }));
 }
@@ -112,7 +136,9 @@ async fn just_chat_denies_every_action_in_an_empty_folder() {
     let place = PathBuf::from(s.fake.requests("/api/session")[0]["location"]["directory"].as_str().unwrap());
     assert!(place.starts_with(s.store.parent().unwrap()));
     assert_eq!(fs::read_dir(place).unwrap().count(), 0);
-    assert_eq!(s.fake.requests("/ses_1")[0]["permissions"], json!([{ "action": "*", "resource": "*", "effect": "deny" }]));
+    let body = &s.fake.requests("/api/session")[0];
+    assert_eq!(body["permissions"], json!([{ "action": "*", "resource": "*", "effect": "deny" }]));
+    assert_eq!(body["metadata"], json!({ "app": { "folder": null } }));
 }
 
 #[tokio::test]
@@ -219,7 +245,7 @@ async fn the_copy_is_made_before_the_first_approved_change() {
     assert_eq!(s.copies(), 1);
     s.fake.finish();
     let (seen, ..) = s.ended().await;
-    let expected = vec![Change { path: "a.txt".into(), kind: ChangeKind::Changed }];
+    let expected = vec![Change::new("a.txt", ChangeKind::Changed)];
     assert!(seen.iter().any(|e| matches!(e, E::UndoReady { changes } if *changes == expected)), "{seen:#?}");
 
     assert_eq!(s.chat.undo_list().await.unwrap(), expected);
@@ -717,4 +743,139 @@ async fn steps_cut_off_before_they_ran_are_not_repeated_failures() {
     s.fake.finish();
     let (seen, outcome, _) = s.ended().await;
     assert_eq!((outcome, texts(&seen).as_str()), (Outcome::Done, "Again."));
+}
+
+#[tokio::test]
+async fn a_reopened_chat_shows_what_was_said() {
+    let mut s = setup().await;
+    s.change().await;
+    s.fake.state.lock().unwrap().messages = vec![
+        json!({ "type": "idle", "id": "i1", "outcome": "succeeded" }),
+        json!({ "type": "assistant", "id": "m1", "time": {}, "content": [{ "type": "text", "text": "done" }], "tokens": { "input": 7, "output": 3 } }),
+        json!({ "type": "user", "id": "u1", "text": "hi" }),
+    ];
+    let o = s.reopen().await;
+    assert_eq!((o.title.as_str(), o.model.as_str(), o.level, o.dir.as_ref()), ("fix it", "muse", Level::High, Some(&s.dir)));
+    assert_eq!((o.blocked, o.context), (None, Some(10)));
+    let change = Change::new("a.txt", ChangeKind::Changed);
+    let said = |t: &str| Past::Text { message: "m1".into(), text: t.into() };
+    assert_eq!(o.past, [Past::You { text: "hi".into() }, said("done"), Past::Undo { changes: vec![change.clone()], undone: false }]);
+
+    let list = s.chat.undo_list().await.unwrap();
+    assert_eq!(list, [change]);
+    s.chat.undo(list).await.unwrap();
+    assert_eq!(fs::read_to_string(s.dir.join("a.txt")).unwrap(), "red");
+}
+
+#[tokio::test]
+async fn the_model_hears_about_an_undo_after_a_restart() {
+    let mut s = setup().await;
+    s.change().await;
+    s.chat.undo(s.chat.undo_list().await.unwrap()).await.unwrap();
+    let o = s.reopen().await;
+    assert!(matches!(&o.past[..], [Past::Undo { undone: true, .. }]), "{:?}", o.past);
+    s.chat.send("next").await.unwrap();
+    let text = s.fake.requests("/prompt")[1]["text"].as_str().unwrap().to_string();
+    assert!(text.starts_with("next") && text.contains("undid") && text.contains("a.txt"), "{text}");
+    s.fake.finish();
+    s.ended().await;
+    // Only once, and bringing the changes back is told as that.
+    s.reopen().await;
+    s.chat.send("more").await.unwrap();
+    assert_eq!(s.fake.requests("/prompt")[2]["text"], "more");
+    s.fake.finish();
+    s.ended().await;
+    s.chat.undo(s.chat.undo_list().await.unwrap()).await.unwrap();
+    s.chat.send("again").await.unwrap();
+    let text = s.fake.requests("/prompt")[3]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("brought back") && !text.contains("undid"), "{text}");
+}
+
+#[tokio::test]
+async fn a_reopened_chat_asks_again_after_allow_edits() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::AllowEdits).await.unwrap();
+    s.fake.finish();
+    s.ended().await;
+    s.reopen().await;
+    s.chat.send("more").await.unwrap();
+    s.fake.edit("p2", "a.txt");
+    s.asked("p2").await;
+    s.fake.ask("p3", "read", &["link.txt"], Value::Null, false);
+    assert_eq!(s.asked("p3").await.kind, Kind::Outside);
+    s.fake.ask("p4", "read", &["a.txt"], Value::Null, false);
+    assert_eq!(s.replied(2).await[1].body["decision"], "once", "reading inside the folder needs no question");
+}
+
+#[tokio::test]
+async fn a_reopened_just_chat_still_has_no_tools() {
+    let mut s = setup_with(false).await;
+    s.fake.state.lock().unwrap().info["permissions"] = Value::Null; // whatever happened to it
+    let o = s.reopen().await;
+    assert_eq!((o.dir, o.blocked), (None, None));
+    assert_eq!(s.fake.requests("/ses_1")[0]["permissions"], json!([{ "action": "*", "resource": "*", "effect": "deny" }]));
+    assert!(s.chat.relocate(s.dir.clone()).await.is_err(), "it must not get a folder");
+}
+
+#[tokio::test]
+async fn a_folder_that_became_a_shortcut_is_missing() {
+    let mut s = setup().await;
+    s.change().await;
+    let elsewhere = s.dir.with_file_name("elsewhere");
+    fs::rename(&s.dir, &elsewhere).unwrap();
+    symlink(&elsewhere, &s.dir).unwrap();
+    let o = s.reopen().await;
+    assert_eq!(o.blocked, Some(Blocked::Missing));
+    assert!(!o.past.iter().any(|p| matches!(p, Past::Undo { .. })));
+    assert!(s.chat.undo_list().await.is_err());
+    assert_eq!(s.chat.send("hi").await.unwrap_err(), app_lib::chat::NO_FOLDER);
+    assert_eq!(s.fake.requests("/prompt").len(), 1);
+
+    // The person chooses its new place.
+    s.chat.relocate(elsewhere.clone()).await.unwrap();
+    assert_eq!(s.fake.requests("/move")[0]["directory"], elsewhere.to_str().unwrap());
+    let o = s.reopen().await;
+    assert_eq!((o.blocked, o.dir), (None, Some(elsewhere)));
+    s.chat.send("hi").await.unwrap();
+    s.fake.ask("p9", "read", &["a.txt"], Value::Null, false);
+    s.replied(2).await;
+}
+
+#[tokio::test]
+async fn a_folder_that_disappears_while_the_chat_is_open_stops_sending() {
+    let mut s = setup().await;
+    s.change().await;
+    fs::rename(&s.dir, s.dir.with_file_name("elsewhere")).unwrap();
+    assert_eq!(s.chat.send("hi").await.unwrap_err(), app_lib::chat::NO_FOLDER);
+}
+
+#[tokio::test]
+async fn a_chat_in_another_folder_than_recorded_is_blocked() {
+    let mut s = setup().await;
+    let other = s.dir.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    s.fake.state.lock().unwrap().folder = json!(other);
+    assert_eq!(s.reopen().await.blocked, Some(Blocked::Moved));
+    assert!(s.chat.send("hi").await.is_err());
+}
+
+#[tokio::test]
+async fn long_history_is_complete() {
+    let mut s = setup().await;
+    let user = |n: usize| json!({ "type": "user", "id": format!("u{n}"), "text": n.to_string() });
+    s.fake.state.lock().unwrap().messages = (0..450).rev().map(user).collect();
+    let texts: Vec<String> = s.reopen().await.past.into_iter().filter_map(|p| if let Past::You { text } = p { Some(text) } else { None }).collect();
+    assert_eq!(texts, (0..450).map(|n| n.to_string()).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn sessions_of_others_are_not_opened() {
+    let s = setup().await;
+    let open = async |id: &str| Chat::open(Api::new(&s.fake.url, "pw"), id, s.shared.clone(), unbounded_channel().0).await.map(|(_, o)| o);
+    assert!(open("../../x").await.is_err());
+    s.fake.state.lock().unwrap().info["metadata"] = Value::Null;
+    assert!(open("ses_1").await.is_err());
 }

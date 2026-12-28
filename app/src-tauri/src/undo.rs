@@ -50,6 +50,15 @@ pub enum ChangeKind {
 pub struct Change {
     pub path: String,
     pub kind: ChangeKind,
+    /// Changed again after the reply that this list belongs to.
+    #[serde(default)]
+    pub later: bool,
+}
+
+impl Change {
+    pub fn new(path: impl Into<String>, kind: ChangeKind) -> Change {
+        Change { path: path.into(), kind, later: false }
+    }
 }
 
 const MOST_FILES: usize = 100_000;
@@ -163,7 +172,15 @@ pub fn available(dir: &Path, store: &Path) -> Result<(), Unavailable> {
 
 /// Deletes a copy that is no longer needed.
 pub fn discard(p: &Point) {
-    let _ = fs::remove_dir_all(&p.copy);
+    remove(&p.copy);
+}
+
+/// Renames first. A half-deleted copy under its old name would make an undo move the person's files away.
+fn remove(copy: &Path) {
+    let gone = copy.with_extension("gone");
+    if fs::rename(copy, &gone).is_ok() {
+        let _ = fs::remove_dir_all(gone);
+    }
 }
 
 /// What is different now, sorted by path.
@@ -179,12 +196,12 @@ fn compare(p: &Point) -> io::Result<Vec<Change>> {
     let mut out = vec![];
     for (path, old) in before {
         match now.remove(&path) {
-            None => out.push(Change { path, kind: ChangeKind::Deleted }),
-            Some(new) if differs(&old, &new, taken)? => out.push(Change { path, kind: ChangeKind::Changed }),
+            None => out.push(Change::new(path, ChangeKind::Deleted)),
+            Some(new) if differs(&old, &new, taken)? => out.push(Change::new(path, ChangeKind::Changed)),
             Some(_) => {}
         }
     }
-    out.extend(now.into_keys().map(|path| Change { path, kind: ChangeKind::Added }));
+    out.extend(now.into_keys().map(|path| Change::new(path, ChangeKind::Added)));
     out.sort();
     Ok(out)
 }
@@ -216,16 +233,13 @@ fn differs(old: &Entry, new: &Entry, taken: Duration) -> io::Result<bool> {
     }
 }
 
-/// Puts the folder back, if `expected` is still exactly what changed. Returns the point that undoes this undo.
+/// Puts exactly these files back. Returns the point that undoes this undo.
 /// New files are moved to `store/undone`, never deleted.
-pub fn restore(p: &Point, expected: &[Change], store: &Path) -> Result<Point, String> {
-    if changes(p)? != expected {
-        return Err("More files changed since this list was made. Look at the new list first.".into());
-    }
+pub fn restore(p: &Point, files: &[Change], store: &Path) -> Result<Point, String> {
     let back = take(&p.dir, store).map_err(|e| format!("Undo is not possible now: {e}."))?;
     let undone = back.copy.with_file_name("undone").join(&back.id);
     // Moving new files away first clears shortcuts and folders that took an old file's place.
-    let (added, old): (Vec<_>, Vec<_>) = expected.iter().partition(|c| c.kind == ChangeKind::Added);
+    let (added, old): (Vec<_>, Vec<_>) = files.iter().partition(|c| c.kind == ChangeKind::Added);
     for change in added {
         move_away(p, &undone, &change.path).map_err(|e| partly(&change.path, e))?;
     }
@@ -280,14 +294,14 @@ fn remove_empty_folders(folder: &Path) -> io::Result<()> {
 /// Deletes all but the newest copies. Files an undo moved away stay.
 pub fn prune(store: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(store) else { return };
-    let mut ids: Vec<String> = entries
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()))
-        .collect();
+    let names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    for name in names.iter().filter(|n| n.ends_with(".gone")) {
+        let _ = fs::remove_dir_all(store.join(name)); // left over from a deletion that was cut off
+    }
+    let mut ids: Vec<&String> = names.iter().filter(|n| n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit())).collect();
     ids.sort();
     for id in ids.iter().rev().skip(keep) {
-        let _ = fs::remove_dir_all(store.join(id));
+        remove(&store.join(id));
     }
 }
 
@@ -340,7 +354,7 @@ mod tests {
     }
 
     fn change(path: &str, kind: ChangeKind) -> Change {
-        Change { path: path.into(), kind }
+        Change::new(path, kind)
     }
 
     #[test]
@@ -420,17 +434,6 @@ mod tests {
         s.undo(&back).unwrap();
         assert_eq!((s.read("a.txt"), s.read("new.txt")), ("later".into(), "new".into()));
         assert!(!s.dir.join("sub/deep/b.txt").exists());
-    }
-
-    #[test]
-    fn refuses_if_the_list_is_out_of_date() {
-        let s = setup();
-        let p = take(&s.dir, &s.store).unwrap();
-        s.write("a.txt", "model");
-        let list = changes(&p).unwrap();
-        s.write("sub/deep/b.txt", "person");
-        assert!(restore(&p, &list, &s.store).is_err());
-        assert_eq!((s.read("a.txt"), s.read("sub/deep/b.txt")), ("model".into(), "person".into()));
     }
 
     #[test]

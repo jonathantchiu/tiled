@@ -23,6 +23,8 @@ pub struct State {
     /// Where the engine says the chat works. Set when it is created.
     pub folder: Value,
     pub jobs: Vec<Value>,
+    /// What the engine keeps about the session, besides its folder.
+    pub info: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +42,7 @@ enum Out {
 
 pub struct Fake {
     pub url: String,
+    pub session: String,
     pub state: Arc<Mutex<State>>,
     out: broadcast::Sender<Out>,
     pub idle: watch::Sender<bool>,
@@ -50,6 +53,10 @@ pub struct Fake {
 impl Fake {
     /// `store` is where copies are made; `watched` is the file to look up in them.
     pub async fn start(store: PathBuf, watched: &str) -> Fake {
+        Fake::named(SESSION, store, watched).await
+    }
+
+    pub async fn named(session: &str, store: PathBuf, watched: &str) -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State::default()));
@@ -57,17 +64,18 @@ impl Fake {
         let (idle, _) = watch::channel(false);
         let connections: Arc<Mutex<Vec<JoinHandle<()>>>> = Default::default();
         let (s, o, i, c, watched) = (state.clone(), out.clone(), idle.clone(), connections.clone(), watched.to_string());
+        let name = session.to_string();
         let server = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let task = tokio::spawn(serve(socket, s.clone(), o.clone(), i.subscribe(), store.clone(), watched.clone()));
+                let task = tokio::spawn(serve(socket, s.clone(), o.clone(), i.subscribe(), store.clone(), watched.clone(), name.clone()));
                 c.lock().unwrap().push(task);
             }
         });
-        Fake { url, state, out, idle, server, connections }
+        Fake { url, session: session.into(), state, out, idle, server, connections }
     }
 
     pub fn event(&self, kind: &str, mut data: Value) {
-        data["sessionID"] = SESSION.into();
+        data["sessionID"] = self.session.clone().into();
         let _ = self.out.send(Out::Event(json!({ "type": kind, "data": data }).to_string()));
     }
 
@@ -81,7 +89,7 @@ impl Fake {
 
     /// Calls a tool and asks for permission. `quiet` leaves out the live event.
     pub fn ask(&self, id: &str, action: &str, resources: &[&str], metadata: Value, quiet: bool) {
-        let p = json!({ "id": id, "sessionID": SESSION, "action": action, "resources": resources, "metadata": metadata });
+        let p = json!({ "id": id, "sessionID": self.session, "action": action, "resources": resources, "metadata": metadata });
         self.state.lock().unwrap().pending.push(p.clone());
         if !quiet {
             self.event("permission.asked", p);
@@ -99,7 +107,7 @@ impl Fake {
     }
 
     pub fn job(&self, id: &str, command: &str, status: &str) {
-        let job = json!({ "kind": "shell", "id": id, "sessionID": SESSION, "status": status, "command": command });
+        let job = json!({ "kind": "shell", "id": id, "sessionID": self.session, "status": status, "command": command });
         let mut s = self.state.lock().unwrap();
         s.jobs.retain(|j| j["id"] != id);
         s.jobs.push(job);
@@ -126,7 +134,7 @@ impl Fake {
     }
 }
 
-async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>, out: broadcast::Sender<Out>, mut idle: watch::Receiver<bool>, store: PathBuf, watched: String) {
+async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>, out: broadcast::Sender<Out>, mut idle: watch::Receiver<bool>, store: PathBuf, watched: String, session: String) {
     let mut raw = vec![];
     let mut part = [0; 4096];
     let (head, mut body) = loop {
@@ -143,7 +151,9 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>, out: broadcast::
         body.extend_from_slice(&part[..n]);
     }
     let mut words = head.split_whitespace();
-    let (method, path) = (words.next().unwrap(), words.next().unwrap().split('?').next().unwrap());
+    let (method, target) = (words.next().unwrap(), words.next().unwrap());
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let asked = |name: &str| query.split('&').find_map(|q| q.strip_prefix(name)?.strip_prefix('='));
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let mut status = 200;
     let mut answer = json!({ "data": {} });
@@ -170,11 +180,23 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>, out: broadcast::
     } else if method == "GET" && path.ends_with("/permission") {
         answer = json!({ "data": state.lock().unwrap().pending });
     } else if method == "GET" && path.ends_with("/message") {
-        answer = json!({ "data": state.lock().unwrap().messages });
+        // Kept newest first. Like the engine, returns at most 200 and a place to go on from.
+        let mut all = state.lock().unwrap().messages.clone();
+        if asked("order") == Some("asc") || asked("cursor").is_some() {
+            all.reverse();
+        }
+        let from: usize = asked("cursor").map_or(0, |c| c.parse().unwrap());
+        let limit: usize = asked("limit").map_or(50, |l| l.parse().unwrap());
+        status = if limit > 200 { 400 } else { 200 };
+        let part: Vec<Value> = all.into_iter().skip(from).take(limit).collect();
+        answer = json!({ "cursor": { "next": (from + part.len()).to_string() }, "data": part });
     } else if method == "GET" && path == "/api/experimental/job" {
         answer = json!({ "data": state.lock().unwrap().jobs });
-    } else if method == "GET" && path == format!("/api/session/{SESSION}") {
-        answer = json!({ "data": { "id": SESSION, "location": { "directory": state.lock().unwrap().folder } } });
+    } else if method == "GET" && path == format!("/api/session/{session}") {
+        let s = state.lock().unwrap();
+        let mut info = if s.info.is_object() { s.info.clone() } else { json!({}) };
+        (info["id"], info["location"]) = (session.clone().into(), json!({ "directory": s.folder }));
+        answer = json!({ "data": info });
     } else if path.ends_with("/reply") {
         let id = path.split('/').rev().nth(1).unwrap();
         let newest = std::fs::read_dir(&store).into_iter().flatten().flatten().map(|e| e.path()).max();
@@ -184,7 +206,7 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>, out: broadcast::
         s.replies.push(Reply { body: body.clone(), copied });
         if body["decision"] == "reject" && body["message"].is_null() {
             s.pending.clear();
-            let _ = out.send(Out::Event(json!({ "type": "session.execution.interrupted", "data": { "sessionID": SESSION, "reason": "user" } }).to_string()));
+            let _ = out.send(Out::Event(json!({ "type": "session.execution.interrupted", "data": { "sessionID": session, "reason": "user" } }).to_string()));
         }
     } else {
         let mut s = state.lock().unwrap();
@@ -194,11 +216,20 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>, out: broadcast::
         }
         if path == "/api/session" {
             s.folder = body["location"]["directory"].clone();
-            answer = json!({ "data": { "id": SESSION } });
+            s.info = body.clone();
+            answer = json!({ "data": { "id": session } });
+        } else if path.ends_with("/move") {
+            s.folder = body["directory"].clone();
+        } else if method == "PATCH" {
+            for (key, value) in body.as_object().unwrap() {
+                s.info[key] = value.clone();
+            }
         } else if path.ends_with("/prompt") && s.refuse_prompts {
             status = 500;
+        } else if path.ends_with("/prompt") {
+            answer = json!({ "data": { "id": format!("u{}", s.requests.iter().filter(|(p, _)| p.ends_with("/prompt")).count()) } });
         } else if path.ends_with("/interrupt") {
-            let _ = out.send(Out::Event(json!({ "type": "session.execution.interrupted", "data": { "sessionID": SESSION, "reason": "user" } }).to_string()));
+            let _ = out.send(Out::Event(json!({ "type": "session.execution.interrupted", "data": { "sessionID": session, "reason": "user" } }).to_string()));
         }
     }
     let text = answer.to_string();

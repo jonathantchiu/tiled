@@ -1,15 +1,22 @@
 use crate::{
     api::Api,
     ask::{self, Ask},
+    chats::Folders,
+    history::{self, Past},
     models::CONTEXT,
     policy::{self, Permission},
+    record::{self, Record},
     undo::{self, Change, Point},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -29,6 +36,7 @@ pub enum Level {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Start {
+    pub title: String,
     /// None means "just chat": no folder and no tools.
     pub dir: Option<PathBuf>,
     pub model: String,
@@ -72,10 +80,50 @@ pub enum ChatEvent {
     Ended { outcome: Outcome, error: Option<String> },
 }
 
+/// What all chats of the app have in common.
+#[derive(Clone)]
+pub struct Shared {
+    /// Everything the app writes.
+    pub data: PathBuf,
+    pub folders: Arc<Folders>,
+}
+
+impl Shared {
+    pub fn new(data: impl Into<PathBuf>) -> Shared {
+        Shared { data: data.into(), folders: Default::default() }
+    }
+}
+
+/// Why nothing can be sent in a saved chat until the person chooses its folder again.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Blocked {
+    /// The folder is gone, or its place now leads somewhere else.
+    Missing,
+    /// The engine works in another folder than the app noted down.
+    Moved,
+}
+
+/// A saved chat, as the page needs it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Opened {
+    pub dir: Option<PathBuf>,
+    pub model: String,
+    pub level: Level,
+    pub title: String,
+    pub past: Vec<Past>,
+    pub context: Option<u64>,
+    pub limit: u64,
+    pub blocked: Option<Blocked>,
+}
+
 /// One conversation. All work happens in one background task, so nothing is answered twice.
 pub struct Chat {
     session: String,
     commands: mpsc::UnboundedSender<Command>,
+    api: Api,
+    gone: Arc<AtomicBool>,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, String>>;
@@ -88,6 +136,7 @@ enum Command {
     Shorten(Reply<()>),
     UndoList(Reply<Vec<Change>>),
     Undo(Vec<Change>, Reply<()>),
+    Relocate(PathBuf, Reply<()>),
     Leave,
 }
 
@@ -101,33 +150,71 @@ enum Net {
 }
 
 impl Chat {
-    pub async fn start(api: Api, s: Start, store: PathBuf, out: UnboundedSender<ChatEvent>) -> Result<Chat, String> {
-        let text = |e: std::io::Error| e.to_string();
+    pub async fn start(api: Api, s: Start, shared: Shared, out: UnboundedSender<ChatEvent>) -> Result<Chat, String> {
         let dir = match &s.dir {
             Some(dir) => dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?,
+            None => nowhere(&shared.data)?,
+        };
+        let session = api.create(&s.title, &dir, s.dir.as_ref().map(|_| dir.as_path()), &s.model, s.level).await?;
+        Chat::run(Task { api, session, dir, folder: s.dir.is_some(), shared, out, ..Task::empty() }).await
+    }
+
+    /// Goes on with a saved chat. Nothing it was once allowed to do is still allowed.
+    pub async fn open(api: Api, session: &str, shared: Shared, out: UnboundedSender<ChatEvent>) -> Result<(Chat, Opened), String> {
+        if !record::is_session(session) {
+            return Err("This is not a session.".into());
+        }
+        let info = api.info(session).await?;
+        let folder = info.folder.ok_or("This session was not made by this app.")?;
+        let dir = match &folder {
+            Some(dir) => dir.clone(),
             None => {
-                let empty = store.with_file_name("just-chat");
-                std::fs::create_dir_all(&empty).map_err(text)?;
-                empty.canonicalize().map_err(text)?
+                api.deny_all(session).await?;
+                nowhere(&shared.data)?
             }
         };
-        let session = api.create(&dir.display().to_string(), &s.model, s.level).await?;
-        if s.dir.is_none() {
-            api.deny_all(&session).await?;
-        }
+        let blocked = match () {
+            _ if info.directory != dir.display().to_string() => Some(Blocked::Moved),
+            _ if !in_place(&dir) => Some(Blocked::Missing),
+            _ => None,
+        };
+        let messages = api.history(session).await?;
+        let record = Record::load(&shared.data, session).filter(|r| r.point.dir == dir && blocked.is_none());
+        let opened = Opened {
+            dir: folder.clone(),
+            model: info.model,
+            level: info.level,
+            title: info.title,
+            past: history::past(&messages, record.as_ref()),
+            context: history::context(&messages),
+            limit: CONTEXT.into(),
+            blocked,
+        };
+        let message = messages.iter().rfind(|m| m["type"] == "user").map(|m| text_of(m, "id")).unwrap_or_default();
+        let task = Task { api, session: session.into(), dir, folder: folder.is_some(), shared, out, record, message, blocked, ..Task::empty() };
+        Ok((Chat::run(task).await?, opened))
+    }
+
+    async fn run(task: Task) -> Result<Chat, String> {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (net_in, net) = mpsc::unbounded_channel();
         let (ready, is_ready) = oneshot::channel();
-        let listener = tokio::spawn(listen(api.clone(), net_in.clone()));
-        let task = Task { api, session: session.clone(), dir, store, out, net_in, ready: Some(ready), ..Task::empty() };
+        let listener = tokio::spawn(listen(task.api.clone(), net_in.clone()));
+        let chat = Chat { session: task.session.clone(), commands, api: task.api.clone(), gone: task.gone.clone() };
+        let task = Task { net_in, ready: Some(ready), ..task };
         tokio::spawn(async move {
             task.run(inbox, net).await;
             listener.abort();
         });
         match tokio::time::timeout(Duration::from_secs(10), is_ready).await {
-            Ok(Ok(())) => Ok(Chat { session, commands }),
+            Ok(Ok(())) => Ok(chat),
             _ => Err("The engine did not open a live connection.".into()),
         }
+    }
+
+    /// False when its engine has stopped. The chat can then be opened again on a new one.
+    pub fn runs_on(&self, api: &Api) -> bool {
+        !self.gone.load(SeqCst) && self.api.same(api)
     }
 
     /// Ends the chat now, whoever still holds on to it. Nothing is answered afterwards.
@@ -168,6 +255,10 @@ impl Chat {
     }
     pub async fn undo(&self, expected: Vec<Change>) -> Result<(), String> {
         self.ask(|r| Command::Undo(expected, r)).await
+    }
+    /// Goes on in another folder, given by its real location.
+    pub async fn relocate(&self, dir: PathBuf) -> Result<(), String> {
+        self.ask(|r| Command::Relocate(dir, r)).await
     }
 }
 
@@ -245,39 +336,62 @@ struct Task {
     api: Api,
     session: String,
     dir: PathBuf,
-    store: PathBuf,
+    /// False for "just chat".
+    folder: bool,
+    shared: Shared,
     out: UnboundedSender<ChatEvent>,
     net_in: UnboundedSender<Net>,
     ready: Option<oneshot::Sender<()>>,
     running: bool,
     shortening: bool,
-    gone: bool,
+    gone: Arc<AtomicBool>,
+    blocked: Option<Blocked>,
     number: u64,
+    /// The person's last message.
+    message: String,
     turn: Turn,
     allow_edits: bool,
-    undo: Option<Point>,
-    /// Files changed back by an undo that the model has not been told about.
-    undone: Option<Vec<Change>>,
+    record: Option<Record>,
 }
 
 const MOVED: &str = "The chat was moved to another folder, so it was stopped. Start a new session.";
+/// The page offers to choose the folder again when it sees this.
+pub const NO_FOLDER: &str = "The folder of this chat was moved or deleted.";
 
-fn text_of(v: &Value, key: &str) -> String {
+/// The empty folder where "just chat" sessions run.
+fn nowhere(data: &Path) -> Result<PathBuf, String> {
+    let empty = data.join("just-chat");
+    std::fs::create_dir_all(&empty).and_then(|()| empty.canonicalize()).map_err(|e| e.to_string())
+}
+
+/// The folder is there, and nothing on the way to it leads elsewhere.
+fn in_place(dir: &Path) -> bool {
+    dir.is_dir() && dir.canonicalize().is_ok_and(|real| real == dir)
+}
+
+pub fn text_of(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_string()
 }
 
-fn error_of(data: &Value) -> String {
+pub fn error_of(data: &Value) -> String {
     let message = text_of(&data["error"], "message");
     if message.is_empty() { "Something went wrong.".into() } else { message }
 }
 
-fn output_of(content: &Value) -> String {
+pub fn output_of(content: &Value) -> String {
     let parts: Vec<String> = content.as_array().into_iter().flatten().map(|c| text_of(c, "text")).collect();
     let text = parts.join("\n");
     match text.char_indices().nth(20_000) {
         Some((end, _)) => format!("{}\n… cut, too long to show", &text[..end]),
         None => text,
     }
+}
+
+/// How much of the model's memory a step used, and how much of that it wrote.
+pub fn used(tokens: &Value) -> (u64, u64) {
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let written = n(&tokens["output"]) + n(&tokens["reasoning"]);
+    (n(&tokens["input"]) + n(&tokens["cache"]["read"]) + n(&tokens["cache"]["write"]) + written, written)
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -290,18 +404,20 @@ impl Task {
             api: Api::new("", ""),
             session: String::new(),
             dir: PathBuf::new(),
-            store: PathBuf::new(),
+            folder: false,
+            shared: Shared::new(""),
             out: mpsc::unbounded_channel().0,
             net_in: mpsc::unbounded_channel().0,
             ready: None,
             running: false,
             shortening: false,
-            gone: false,
+            gone: Default::default(),
+            blocked: None,
             number: 0,
+            message: String::new(),
             turn: Turn::default(),
             allow_edits: false,
-            undo: None,
-            undone: None,
+            record: None,
         }
     }
 
@@ -326,6 +442,7 @@ impl Task {
             let _ = self.api.interrupt(&self.session).await;
             self.end_background().await;
         }
+        self.shared.folders.done(&self.session);
     }
 
     async fn command(&mut self, command: Command) {
@@ -337,13 +454,14 @@ impl Task {
             Command::Shorten(r) => drop(r.send(self.shorten().await)),
             Command::UndoList(r) => drop(r.send(self.undo_list().await)),
             Command::Undo(expected, r) => drop(r.send(self.undo(expected).await)),
+            Command::Relocate(dir, r) => drop(r.send(self.relocate(dir).await)),
             Command::Leave => {}
         }
     }
 
     fn free(&self) -> Result<(), String> {
         match () {
-            _ if self.gone => Err("The engine has stopped. Start a new session.".into()),
+            _ if self.gone.load(SeqCst) => Err("The engine has stopped. Try again.".into()),
             _ if self.running => Err("Wait until the reply is finished, or stop it.".into()),
             _ if self.shortening => Err("The chat is still being shortened.".into()),
             _ => Ok(()),
@@ -352,18 +470,45 @@ impl Task {
 
     async fn send(&mut self, text: &str) -> Result<(), String> {
         self.free()?;
-        let mut text = text.to_string();
-        if let Some(changes) = &self.undone {
-            let names: Vec<&str> = changes.iter().take(20).map(|c| c.path.as_str()).collect();
-            let more = if changes.len() > 20 { " and others" } else { "" };
-            text += &format!("\n\n(Note: I undid your last file changes: {}{more}. Read files again before relying on them.)", names.join(", "));
+        if self.folder && (self.blocked.is_some() || !in_place(&self.dir)) {
+            return Err(NO_FOLDER.into());
         }
+        let note = self.record.as_ref().and_then(|r| r.tell.as_ref().map(|changes| history::note(changes, r.undone)));
         self.turn = Turn::default();
         self.number += 1;
-        self.api.prompt(&self.session, &text).await?;
-        self.undone = None;
+        self.message = self.api.prompt(&self.session, &(text.to_string() + &note.unwrap_or_default())).await?;
+        if let Some(record) = self.record.as_mut().filter(|r| r.tell.is_some()) {
+            record.tell = None;
+            self.save_record();
+        }
+        self.begin();
+        Ok(())
+    }
+
+    fn begin(&mut self) {
         self.running = true;
+        self.shared.folders.working(&self.session, &self.dir);
         self.emit(ChatEvent::Reading);
+    }
+
+    /// Without the file, undo still works until the app closes.
+    fn save_record(&self) {
+        if let Some(record) = &self.record {
+            let _ = record.save(&self.shared.data, &self.session);
+        }
+    }
+
+    async fn relocate(&mut self, dir: PathBuf) -> Result<(), String> {
+        self.free()?;
+        if !self.folder {
+            return Err("This chat has no folder.".into());
+        }
+        if !in_place(&dir) {
+            return Err(format!("{} is not a folder.", dir.display()));
+        }
+        self.api.relocate(&self.session, &dir).await?;
+        Record::forget(&self.shared.data, &self.session);
+        (self.dir, self.blocked, self.record, self.allow_edits) = (dir, None, None, false);
         Ok(())
     }
 
@@ -415,7 +560,7 @@ impl Task {
             self.catch_up().await;
         }
         (self.running, self.shortening, self.turn.background) = (false, false, false);
-        if outcome != Outcome::Done && !self.gone {
+        if outcome != Outcome::Done && !self.gone.load(SeqCst) {
             // Before looking at the changes, so that nothing changes afterwards.
             self.turn.over = true;
             self.end_background().await;
@@ -428,13 +573,14 @@ impl Task {
             match blocking(move || undo::changes(&point)).await.and_then(|c| c) {
                 Ok(changes) if changes.is_empty() => undo::discard(&copy),
                 Ok(changes) => {
-                    self.undo = Some(copy);
-                    self.undone = None;
+                    self.record = Some(Record::new(self.message.clone(), copy, changes.clone()));
+                    self.save_record();
                     self.emit(ChatEvent::UndoReady { changes });
                 }
                 Err(reason) => self.emit(ChatEvent::UndoUnavailable { reason }),
             }
         }
+        self.shared.folders.done(&self.session);
         self.emit(ChatEvent::Ended { outcome, error });
     }
 
@@ -498,8 +644,7 @@ impl Task {
         } else {
             self.turn = Turn::default();
             self.number += 1;
-            self.running = true;
-            self.emit(ChatEvent::Reading);
+            self.begin();
         }
     }
 
@@ -554,9 +699,9 @@ impl Task {
             }
             Net::Down => self.turn.parts.values_mut().for_each(|p| p.broken = true),
             Net::Gone => {
-                self.gone = true;
+                self.gone.store(true, SeqCst);
                 self.turn.reconnected = false;
-                self.end(Outcome::Failed, Some("The engine stopped. Start a new session.".into())).await;
+                self.end(Outcome::Failed, Some("The engine stopped. Send a message to go on.".into())).await;
             }
             Net::Idle(number) if number == self.number && self.running => {
                 self.turn.reconnected = true;
@@ -627,9 +772,7 @@ impl Task {
     }
 
     fn measure(&mut self, tokens: &Value) {
-        let n = |v: &Value| v.as_u64().unwrap_or(0);
-        let written = n(&tokens["output"]) + n(&tokens["reasoning"]);
-        let used = n(&tokens["input"]) + n(&tokens["cache"]["read"]) + n(&tokens["cache"]["write"]) + written;
+        let (used, written) = used(tokens);
         self.emit(ChatEvent::Context { used, limit: CONTEXT.into() });
         if self.turn.writing > Duration::from_millis(200) && written > 0 {
             self.emit(ChatEvent::Speed { tokens_per_second: written as f32 / self.turn.writing.as_secs_f32() });
@@ -743,15 +886,21 @@ impl Task {
                 return;
             }
         }
-        let ask = ask::describe(&self.dir, &p, self.turn.tools.get(&source).map(|t| &t.input));
-        if self.allow_edits && ask.can_allow_edits && self.ready_to_undo().await.is_ok() {
+        let mut ask = ask::describe(&self.dir, &p, self.turn.tools.get(&source).map(|t| &t.input));
+        let shared = policy::changes_files(&p) && self.shared.folders.others_change(&self.session, &self.dir);
+        if shared {
+            let both = "Another chat is changing files in this folder. Undo may cover both.";
+            ask.warning = Some(ask.warning.map_or(both.into(), |w| format!("{w} {both}")));
+        }
+        if self.allow_edits && !shared && ask.can_allow_edits && self.ready_to_undo().await.is_ok() {
+            self.shared.folders.changes(&self.session);
             if self.api.allow(&self.session, &p.id).await.is_err() {
                 self.turn.handled.remove(&p.id);
             }
             return;
         }
         if policy::changes_files(&p) && self.turn.copy.is_none() && !self.turn.no_undo {
-            let (dir, store) = (self.dir.clone(), self.store.clone());
+            let (dir, store) = (self.dir.clone(), self.store());
             let possible = blocking(move || undo::available(&dir, &store).map_err(|e| e.to_string())).await.and_then(|r| r);
             if let Err(reason) = possible {
                 self.turn.no_undo = true;
@@ -762,6 +911,11 @@ impl Task {
         self.emit(ChatEvent::Ask { ask });
     }
 
+    /// Where copies for undo are kept.
+    fn store(&self) -> PathBuf {
+        self.shared.data.join("undo")
+    }
+
     /// Makes sure this turn's copy exists before anything changes.
     async fn ready_to_undo(&mut self) -> Result<(), String> {
         if self.turn.copy.is_some() {
@@ -770,7 +924,7 @@ impl Task {
         if self.turn.no_undo {
             return Err("undo is not available".into());
         }
-        let (dir, store) = (self.dir.clone(), self.store.clone());
+        let (dir, store) = (self.dir.clone(), self.store());
         let made = blocking(move || {
             let made = undo::take(&dir, &store).map_err(|e| e.to_string());
             undo::prune(&store, 10);
@@ -807,13 +961,17 @@ impl Task {
                 && let Err(reason) = self.ready_to_undo().await {
                     return Err(format!("This cannot be undone: {reason}. Allow again to go ahead without undo."));
                 }
+            if policy::changes_files(&p) {
+                self.shared.folders.changes(&self.session);
+            }
             self.api.allow(&self.session, id).await?;
         }
         self.turn.asked.remove(id);
         self.emit(ChatEvent::Answered { id: id.into(), allowed });
         if answer == Answer::AllowEdits && ask::describe(&self.dir, &p, None).can_allow_edits {
             self.allow_edits = true;
-            for other in self.turn.asked.values().cloned().collect::<Vec<_>>() {
+            let shared = self.shared.folders.others_change(&self.session, &self.dir);
+            for other in self.turn.asked.values().filter(|_| !shared).cloned().collect::<Vec<_>>() {
                 if ask::describe(&self.dir, &other, None).can_allow_edits && self.api.allow(&self.session, &other.id).await.is_ok() {
                     self.turn.asked.remove(&other.id);
                     self.emit(ChatEvent::Answered { id: other.id, allowed: true });
@@ -824,20 +982,21 @@ impl Task {
     }
 
     async fn undo_list(&mut self) -> Result<Vec<Change>, String> {
-        let point = self.undo.clone().ok_or("There is nothing to undo.")?;
-        blocking(move || undo::changes(&point)).await?
+        let record = self.record.clone().ok_or("There is nothing to undo.")?;
+        blocking(move || record.list()).await?
     }
 
     async fn undo(&mut self, expected: Vec<Change>) -> Result<(), String> {
         if self.running {
             return Err("Wait until the reply is finished, or stop it.".into());
         }
-        let point = self.undo.clone().ok_or("There is nothing to undo.")?;
-        let (store, list) = (self.store.clone(), expected.clone());
-        let back = blocking(move || undo::restore(&point, &list, &store)).await??;
-        self.undo = Some(back);
-        // Undoing an undo brings back what the model already knows.
-        self.undone = if self.undone.is_some() { None } else { Some(expected) };
+        if self.shared.folders.others_work(&self.session, &self.dir) {
+            return Err("Another chat is working in this folder. Wait until it is finished, or stop it.".into());
+        }
+        let record = self.record.clone().ok_or("There is nothing to undo.")?;
+        let store = self.store();
+        self.record = Some(blocking(move || record.restore(&expected, &store)).await??);
+        self.save_record();
         Ok(())
     }
 }

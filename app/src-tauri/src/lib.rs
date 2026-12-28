@@ -2,9 +2,12 @@ pub mod api;
 pub mod app;
 pub mod ask;
 pub mod chat;
+pub mod chats;
 pub mod engine;
+pub mod history;
 pub mod models;
 pub mod policy;
+pub mod record;
 pub mod theme;
 pub mod undo;
 

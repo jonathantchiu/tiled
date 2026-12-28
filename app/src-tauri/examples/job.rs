@@ -4,7 +4,7 @@
 use app_lib::{
     api::Api,
     ask::Kind,
-    chat::{Answer, Chat, ChatEvent, Start},
+    chat::{Answer, Chat, ChatEvent, Shared, Start},
     engine::{Engine, Paths},
     models::Models,
 };
@@ -28,8 +28,8 @@ async fn main() -> Result<(), String> {
     let result = async {
         let level = serde_json::from_value(json!(level)).map_err(|e| e.to_string())?;
         let (out, mut events) = unbounded_channel();
-        let start = Start { dir: Some(dir.into()), model: model.clone(), level };
-        let chat = Chat::start(Api::of(&engine), start, data.join("undo"), out).await?;
+        let start = Start { title: "job".into(), dir: Some(dir.into()), model: model.clone(), level };
+        let chat = Chat::start(Api::of(&engine), start, Shared::new(data), out).await?;
         let begin = Instant::now();
         chat.send(prompt).await?;
         let (mut texts, mut asks, mut tools, mut speeds) = (vec![], vec![], vec![], vec![]);

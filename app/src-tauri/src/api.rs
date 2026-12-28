@@ -3,7 +3,10 @@ use futures_util::StreamExt;
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Talks to a running engine.
 #[derive(Clone)]
@@ -21,12 +24,61 @@ pub struct Job {
     pub status: String,
 }
 
+/// What the engine keeps about a session.
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub level: Level,
+    /// Where the engine works.
+    pub directory: String,
+    /// The app's own note of the folder. The inner None is "just chat", the outer one a session this app did not note down.
+    pub folder: Option<Option<PathBuf>>,
+    /// When the last message was sent, in milliseconds since 1970. None before the first one.
+    pub used: Option<u64>,
+}
+
+impl Info {
+    fn of(v: &Value) -> Info {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        Info {
+            id: text(&v["id"]),
+            title: text(&v["title"]),
+            model: text(&v["model"]["id"]),
+            level: if v["model"]["variant"] == "low" { Level::Low } else { Level::High },
+            directory: text(&v["location"]["directory"]),
+            folder: v["metadata"][NOTE].get("folder").map(|f| f.as_str().map(PathBuf::from)),
+            used: v["time"]["busy"].as_f64().map(|t| t as u64),
+        }
+    }
+}
+
+/// The key for the app's own data in a session.
+const NOTE: &str = "app";
+
+fn note(folder: Option<&Path>) -> Value {
+    json!({ NOTE: { "folder": folder.map(|f| f.display().to_string()) } })
+}
+
+/// The most the engine returns at once.
+const PAGE: usize = 200;
+
 const QUICK: Duration = Duration::from_secs(30);
+
+fn nothing_allowed() -> Value {
+    json!([{ "action": "*", "resource": "*", "effect": "deny" }])
+}
 
 impl Api {
     pub fn new(url: &str, password: &str) -> Api {
         let http = Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build().unwrap_or_default();
         Api { url: url.into(), password: password.into(), http }
+    }
+
+    /// True when both talk to the same running engine.
+    pub fn same(&self, other: &Api) -> bool {
+        (&self.url, &self.password) == (&other.url, &other.password)
     }
 
     pub fn of(engine: &Engine) -> Api {
@@ -65,24 +117,72 @@ impl Api {
         json!({ "providerID": "lmstudio", "id": model, "variant": level })
     }
 
-    pub async fn create(&self, dir: &str, model: &str, level: Level) -> Result<String, String> {
-        let body = json!({ "location": { "directory": dir }, "model": Api::model(model, level) });
+    /// `folder` is None for "just chat", which takes every tool away. The engine then works in `dir`, an empty folder.
+    pub async fn create(&self, title: &str, dir: &Path, folder: Option<&Path>, model: &str, level: Level) -> Result<String, String> {
+        // Without a title the engine asks the model for one, which delays the first reply.
+        let title = if title.trim().is_empty() { "new session" } else { title };
+        let mut body = json!({ "title": title, "location": { "directory": dir }, "model": Api::model(model, level), "metadata": note(folder) });
+        if folder.is_none() {
+            body["permissions"] = nothing_allowed();
+        }
         let made: Value = Api::read(self.call(Method::POST, "/api/session", Some(body), Some(QUICK)).await?).await?;
         made["id"].as_str().map(str::to_string).ok_or_else(|| "The engine did not create a session".into())
     }
 
+    async fn patch(&self, session: &str, body: Value) -> Result<(), String> {
+        self.call(Method::PATCH, &format!("/api/session/{session}"), Some(body), Some(QUICK)).await.map(drop)
+    }
+
     /// Takes every tool away from a session.
     pub async fn deny_all(&self, session: &str) -> Result<(), String> {
-        let body = json!({ "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }] });
-        self.call(Method::PATCH, &format!("/api/session/{session}"), Some(body), Some(QUICK)).await.map(drop)
+        self.patch(session, json!({ "permissions": nothing_allowed() })).await
+    }
+
+    /// Lets the session go on in another folder.
+    pub async fn relocate(&self, session: &str, dir: &Path) -> Result<(), String> {
+        self.post(&format!("/api/session/{session}/move"), Some(json!({ "directory": dir }))).await?;
+        self.patch(session, json!({ "metadata": note(Some(dir)) })).await
+    }
+
+    /// Everything on a list that comes in parts.
+    async fn pages(&self, path: &str) -> Result<Vec<Value>, String> {
+        let mut all: Vec<Value> = vec![];
+        let mut from = "order=asc".to_string();
+        loop {
+            let page: Value = self.call(Method::GET, &format!("{path}?limit={PAGE}&{from}"), None, Some(QUICK)).await?.json().await.map_err(|e| e.to_string())?;
+            let items = page["data"].as_array().ok_or("The engine's list was not understood.")?;
+            all.extend(items.iter().cloned());
+            match page["cursor"]["next"].as_str() {
+                Some(next) if items.len() == PAGE => from = format!("cursor={next}"),
+                _ => return Ok(all),
+            }
+        }
+    }
+
+    /// Every session that was not started by another one.
+    pub async fn sessions(&self) -> Result<Vec<Info>, String> {
+        Ok(self.pages("/api/session").await?.iter().filter(|s| s["parentID"].is_null()).map(Info::of).collect())
+    }
+
+    /// Every message of a session, oldest first.
+    pub async fn history(&self, session: &str) -> Result<Vec<Value>, String> {
+        self.pages(&format!("/api/session/{session}/message")).await
+    }
+
+    pub async fn info(&self, session: &str) -> Result<Info, String> {
+        let info: Value = Api::read(self.call(Method::GET, &format!("/api/session/{session}"), None, Some(QUICK)).await?).await?;
+        Ok(Info::of(&info))
     }
 
     pub async fn set_model(&self, session: &str, model: &str, level: Level) -> Result<(), String> {
         self.post(&format!("/api/session/{session}/model"), Some(json!({ "model": Api::model(model, level) }))).await
     }
 
-    pub async fn prompt(&self, session: &str, text: &str) -> Result<(), String> {
-        self.post(&format!("/api/session/{session}/prompt"), Some(json!({ "text": text }))).await
+    /// Returns the name of the new message.
+    pub async fn prompt(&self, session: &str, text: &str) -> Result<String, String> {
+        let path = format!("/api/session/{session}/prompt");
+        let sent: Value = Api::read(self.call(Method::POST, &path, Some(json!({ "text": text })), Some(QUICK)).await?).await?;
+        Ok(sent["id"].as_str().unwrap_or_default().to_string())
     }
 
     pub async fn compact(&self, session: &str) -> Result<(), String> {
@@ -99,8 +199,8 @@ impl Api {
 
     /// The folder the engine is really working in.
     pub async fn folder(&self, session: &str) -> Result<String, String> {
-        let info: Value = Api::read(self.call(Method::GET, &format!("/api/session/{session}"), None, Some(QUICK)).await?).await?;
-        info["location"]["directory"].as_str().map(str::to_string).ok_or_else(|| "The engine did not name the chat's folder.".into())
+        let directory = self.info(session).await?.directory;
+        if directory.is_empty() { Err("The engine did not name the chat's folder.".into()) } else { Ok(directory) }
     }
 
     /// Commands that go on in the background: those still running, and those whose result the model has not read yet.
