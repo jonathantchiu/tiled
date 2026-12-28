@@ -322,6 +322,8 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello): void {
       },
       undo: async expected => {
         if (state.busy) return say('Wait until the reply is finished, or stop it.')
+        // The page redraws a moment later, so a double click arrives here twice.
+        if (state.entries.findLast(e => e.kind === 'undo')?.stage !== 'confirm') return
         dispatch({ type: 'undoing' })
         try {
           await bridge.undo(expected)
