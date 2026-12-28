@@ -1,6 +1,8 @@
-mod ask;
-mod policy;
-mod theme;
+pub mod ask;
+pub mod engine;
+pub mod models;
+pub mod policy;
+pub mod theme;
 
 use std::sync::Mutex;
 use tauri::{Emitter, Manager, State};
