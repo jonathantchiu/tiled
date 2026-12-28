@@ -196,11 +196,10 @@ fn can_lose(dir: &Path, command: &str) -> Vec<String> {
             Some(Err('>')) => {
                 let appends = tokens.next_if(|t| matches!(t, Err('>'))).is_some();
                 tokens.next_if(|t| matches!(t, Err('|')));
-                if let Some(Ok(target)) = tokens.next_if(Result::is_ok) {
-                    if !appends && is_file(&target.text) {
+                if let Some(Ok(target)) = tokens.next_if(Result::is_ok)
+                    && !appends && is_file(&target.text) {
                         found.push(target.text);
                     }
-                }
             }
             end => {
                 let part = std::mem::take(&mut parts);

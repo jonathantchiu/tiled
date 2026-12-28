@@ -1,0 +1,742 @@
+use crate::{
+    api::Api,
+    ask::{self, Ask},
+    models::CONTEXT,
+    policy::{self, Permission},
+    undo::{self, Change, Point},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{
+        mpsc::{self, UnboundedSender},
+        oneshot,
+    },
+    time::sleep,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Low,
+    High,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Start {
+    /// None means "just chat": no folder and no tools.
+    pub dir: Option<PathBuf>,
+    pub model: String,
+    pub level: Level,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "reason")]
+pub enum Answer {
+    Allow,
+    AllowEdits,
+    Deny(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Done,
+    Stopped,
+    Denied,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ChatEvent {
+    Reading,
+    Thinking { delta: String },
+    Text { message: String, delta: String },
+    ToolStarted { id: String, name: String, input: Value },
+    ToolDone { id: String, ok: bool, output: String },
+    Ask { ask: Ask },
+    Answered { id: String, allowed: bool },
+    UndoReady { changes: Vec<Change> },
+    UndoUnavailable { reason: String },
+    Context { used: u64, limit: u64 },
+    Speed { tokens_per_second: f32 },
+    Shortened,
+    Ended { outcome: Outcome, error: Option<String> },
+}
+
+/// One conversation. All work happens in one background task, so nothing is answered twice.
+pub struct Chat {
+    session: String,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+type Reply<T> = oneshot::Sender<Result<T, String>>;
+
+enum Command {
+    Send(String, Reply<()>),
+    Answer(String, Answer, Reply<()>),
+    Stop(Reply<()>),
+    SetModel(String, Level, Reply<()>),
+    Shorten(Reply<()>),
+    UndoList(Reply<Vec<Change>>),
+    Undo(Vec<Change>, Reply<()>),
+}
+
+enum Net {
+    Up,
+    Event(Value),
+    Down,
+    Gone,
+    /// The engine finished the turn with this number.
+    Idle(u64),
+}
+
+impl Chat {
+    pub async fn start(api: Api, s: Start, store: PathBuf, out: UnboundedSender<ChatEvent>) -> Result<Chat, String> {
+        let text = |e: std::io::Error| e.to_string();
+        let dir = match &s.dir {
+            Some(dir) => dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?,
+            None => {
+                let empty = store.with_file_name("just-chat");
+                std::fs::create_dir_all(&empty).map_err(text)?;
+                empty.canonicalize().map_err(text)?
+            }
+        };
+        let session = api.create(&dir.display().to_string(), &s.model, s.level).await?;
+        if s.dir.is_none() {
+            api.deny_all(&session).await?;
+        }
+        let (commands, inbox) = mpsc::unbounded_channel();
+        let (net_in, net) = mpsc::unbounded_channel();
+        let (ready, is_ready) = oneshot::channel();
+        let listener = tokio::spawn(listen(api.clone(), net_in.clone()));
+        let task = Task { api, session: session.clone(), dir, store, out, net_in, ready: Some(ready), ..Task::empty() };
+        tokio::spawn(async move {
+            task.run(inbox, net).await;
+            listener.abort();
+        });
+        match tokio::time::timeout(Duration::from_secs(10), is_ready).await {
+            Ok(Ok(())) => Ok(Chat { session, commands }),
+            _ => Err("The engine did not open a live connection.".into()),
+        }
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    async fn ask<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, String> {
+        let (tx, rx) = oneshot::channel();
+        let closed = || "This chat has ended.".to_string();
+        self.commands.send(command(tx)).map_err(|_| closed())?;
+        rx.await.map_err(|_| closed())?
+    }
+
+    /// Returns once the engine has the message. The reply arrives as events.
+    pub async fn send(&self, text: &str) -> Result<(), String> {
+        self.ask(|r| Command::Send(text.into(), r)).await
+    }
+    pub async fn answer(&self, id: &str, answer: Answer) -> Result<(), String> {
+        self.ask(|r| Command::Answer(id.into(), answer, r)).await
+    }
+    pub async fn stop(&self) -> Result<(), String> {
+        self.ask(Command::Stop).await
+    }
+    pub async fn set_model(&self, model: &str, level: Level) -> Result<(), String> {
+        self.ask(|r| Command::SetModel(model.into(), level, r)).await
+    }
+    pub async fn shorten(&self) -> Result<(), String> {
+        self.ask(Command::Shorten).await
+    }
+    /// What an undo would change back right now.
+    pub async fn undo_list(&self) -> Result<Vec<Change>, String> {
+        self.ask(Command::UndoList).await
+    }
+    pub async fn undo(&self, expected: Vec<Change>) -> Result<(), String> {
+        self.ask(|r| Command::Undo(expected, r)).await
+    }
+}
+
+/// Keeps a live connection open, and gives up when the engine stays unreachable.
+async fn listen(api: Api, net: UnboundedSender<Net>) {
+    let mut last_up = Instant::now();
+    loop {
+        let mut up = false;
+        let _ = api
+            .listen(|event| {
+                up |= event["type"] == "server.connected";
+                let _ = net.send(if event["type"] == "server.connected" { Net::Up } else { Net::Event(event) });
+            })
+            .await;
+        if up {
+            last_up = Instant::now();
+            let _ = net.send(Net::Down);
+        }
+        if last_up.elapsed() > Duration::from_secs(3) {
+            let _ = net.send(Net::Gone);
+            return;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[derive(Default)]
+struct Tool {
+    name: String,
+    input: Value,
+    started: bool,
+    done: bool,
+}
+
+/// One piece of reply text and how much of it the page already has.
+#[derive(Default)]
+struct Part {
+    shown: String,
+    /// Something was missed: wait for the full text.
+    broken: bool,
+}
+
+/// What belongs to one turn and is forgotten when the next one starts.
+#[derive(Default)]
+struct Turn {
+    parts: BTreeMap<(String, u64), Part>,
+    /// Messages already shown in full after a reconnection.
+    complete: HashSet<String>,
+    tools: HashMap<String, Tool>,
+    reconnected: bool,
+    asked: BTreeMap<String, Permission>,
+    handled: HashSet<String>,
+    /// Requests seen before their tool call, with the number of looks so far.
+    waiting: HashMap<String, u32>,
+    copy: Option<Point>,
+    no_undo: bool,
+    stopped: bool,
+    denied: bool,
+    failure: Option<String>,
+    last_failed: Option<(String, u32)>,
+    give_up: Option<Instant>,
+    first_token: Option<Instant>,
+    writing: Duration,
+}
+
+struct Task {
+    api: Api,
+    session: String,
+    dir: PathBuf,
+    store: PathBuf,
+    out: UnboundedSender<ChatEvent>,
+    net_in: UnboundedSender<Net>,
+    ready: Option<oneshot::Sender<()>>,
+    running: bool,
+    shortening: bool,
+    gone: bool,
+    number: u64,
+    turn: Turn,
+    allow_edits: bool,
+    undo: Option<Point>,
+    /// Files changed back by an undo that the model has not been told about.
+    undone: Option<Vec<Change>>,
+}
+
+fn text_of(v: &Value, key: &str) -> String {
+    v[key].as_str().unwrap_or_default().to_string()
+}
+
+fn error_of(data: &Value) -> String {
+    let message = text_of(&data["error"], "message");
+    if message.is_empty() { "Something went wrong.".into() } else { message }
+}
+
+fn output_of(content: &Value) -> String {
+    let parts: Vec<String> = content.as_array().into_iter().flatten().map(|c| text_of(c, "text")).collect();
+    let text = parts.join("\n");
+    match text.char_indices().nth(20_000) {
+        Some((end, _)) => format!("{}\n… cut, too long to show", &text[..end]),
+        None => text,
+    }
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())
+}
+
+impl Task {
+    fn empty() -> Task {
+        Task {
+            api: Api::new("", ""),
+            session: String::new(),
+            dir: PathBuf::new(),
+            store: PathBuf::new(),
+            out: mpsc::unbounded_channel().0,
+            net_in: mpsc::unbounded_channel().0,
+            ready: None,
+            running: false,
+            shortening: false,
+            gone: false,
+            number: 0,
+            turn: Turn::default(),
+            allow_edits: false,
+            undo: None,
+            undone: None,
+        }
+    }
+
+    fn emit(&self, event: ChatEvent) {
+        let _ = self.out.send(event);
+    }
+
+    async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Command>, mut net: mpsc::UnboundedReceiver<Net>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                command = inbox.recv() => match command {
+                    Some(command) => self.command(command).await,
+                    None => break,
+                },
+                Some(message) = net.recv() => self.net(message).await,
+                _ = tick.tick(), if self.running || self.shortening => self.check().await,
+            }
+        }
+        if self.running {
+            let _ = self.api.interrupt(&self.session).await;
+        }
+    }
+
+    async fn command(&mut self, command: Command) {
+        match command {
+            Command::Send(text, r) => drop(r.send(self.send(&text).await)),
+            Command::Answer(id, answer, r) => drop(r.send(self.answer(&id, answer).await)),
+            Command::Stop(r) => drop(r.send(self.stop().await)),
+            Command::SetModel(model, level, r) => drop(r.send(self.set_model(&model, level).await)),
+            Command::Shorten(r) => drop(r.send(self.shorten().await)),
+            Command::UndoList(r) => drop(r.send(self.undo_list().await)),
+            Command::Undo(expected, r) => drop(r.send(self.undo(expected).await)),
+        }
+    }
+
+    fn free(&self) -> Result<(), String> {
+        match () {
+            _ if self.gone => Err("The engine has stopped. Start a new session.".into()),
+            _ if self.running => Err("Wait until the reply is finished, or stop it.".into()),
+            _ if self.shortening => Err("The chat is still being shortened.".into()),
+            _ => Ok(()),
+        }
+    }
+
+    async fn send(&mut self, text: &str) -> Result<(), String> {
+        self.free()?;
+        let mut text = text.to_string();
+        if let Some(changes) = &self.undone {
+            let names: Vec<&str> = changes.iter().take(20).map(|c| c.path.as_str()).collect();
+            let more = if changes.len() > 20 { " and others" } else { "" };
+            text += &format!("\n\n(Note: I undid your last file changes: {}{more}. Read files again before relying on them.)", names.join(", "));
+        }
+        self.turn = Turn::default();
+        self.number += 1;
+        self.api.prompt(&self.session, &text).await?;
+        self.undone = None;
+        self.running = true;
+        self.emit(ChatEvent::Reading);
+        Ok(())
+    }
+
+    async fn stop(&mut self) -> Result<(), String> {
+        if !self.running && !self.shortening {
+            return Ok(());
+        }
+        self.turn.stopped = true;
+        self.interrupt().await
+    }
+
+    /// Asks the engine to stop. If it never confirms, the turn ends anyway after a while.
+    async fn interrupt(&mut self) -> Result<(), String> {
+        self.turn.give_up.get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
+        self.api.interrupt(&self.session).await
+    }
+
+    async fn fail(&mut self, why: String) {
+        if self.turn.failure.is_none() {
+            self.turn.failure = Some(why);
+            let _ = self.interrupt().await;
+        }
+    }
+
+    /// Not during a reply: its next step would load a second model next to the first.
+    async fn set_model(&mut self, model: &str, level: Level) -> Result<(), String> {
+        self.free()?;
+        self.api.set_model(&self.session, model, level).await
+    }
+
+    async fn shorten(&mut self) -> Result<(), String> {
+        self.free()?;
+        self.turn = Turn::default();
+        self.api.compact(&self.session).await?;
+        self.shortening = true;
+        Ok(())
+    }
+
+    async fn end(&mut self, outcome: Outcome, error: Option<String>) {
+        if !self.running && !self.shortening {
+            return;
+        }
+        if self.turn.reconnected {
+            self.catch_up().await;
+        }
+        (self.running, self.shortening) = (false, false);
+        for id in std::mem::take(&mut self.turn.asked).into_keys() {
+            self.emit(ChatEvent::Answered { id, allowed: false });
+        }
+        if let Some(copy) = self.turn.copy.take() {
+            let point = copy.clone();
+            match blocking(move || undo::changes(&point)).await.and_then(|c| c) {
+                Ok(changes) if changes.is_empty() => undo::discard(&copy),
+                Ok(changes) => {
+                    self.undo = Some(copy);
+                    self.undone = None;
+                    self.emit(ChatEvent::UndoReady { changes });
+                }
+                Err(reason) => self.emit(ChatEvent::UndoUnavailable { reason }),
+            }
+        }
+        self.emit(ChatEvent::Ended { outcome, error });
+    }
+
+    /// Ends the turn for whichever reason came first.
+    async fn end_early(&mut self, fallback: String) {
+        let turn = &mut self.turn;
+        match turn.failure.take() {
+            Some(why) => self.end(Outcome::Failed, Some(why)).await,
+            None if turn.stopped => self.end(Outcome::Stopped, None).await,
+            None if turn.denied => self.end(Outcome::Denied, None).await,
+            None => self.end(Outcome::Failed, Some(fallback)).await,
+        }
+    }
+
+    async fn finished(&mut self) {
+        if self.turn.denied || self.turn.stopped || self.turn.failure.is_some() {
+            self.end_early(String::new()).await;
+        } else {
+            self.end(Outcome::Done, None).await;
+        }
+    }
+
+    /// Once a second: finds requests whose live event was missed or that no longer wait.
+    async fn check(&mut self) {
+        if self.turn.give_up.is_some_and(|t| t < Instant::now()) {
+            return self.end_early("It did not stop in time.".into()).await;
+        }
+        if !self.running {
+            return;
+        }
+        let Ok(pending) = self.api.pending(&self.session).await else { return };
+        let gone: Vec<String> = self.turn.asked.keys().filter(|id| !pending.iter().any(|p| p.id == **id)).cloned().collect();
+        for id in gone {
+            self.turn.asked.remove(&id);
+            self.emit(ChatEvent::Answered { id, allowed: false });
+        }
+        for p in pending {
+            self.permission(p).await;
+        }
+    }
+
+    async fn net(&mut self, message: Net) {
+        match message {
+            Net::Up => {
+                if let Some(ready) = self.ready.take() {
+                    let _ = ready.send(());
+                } else if self.running {
+                    self.turn.reconnected = true;
+                    self.catch_up().await;
+                    let (api, session, net, number) = (self.api.clone(), self.session.clone(), self.net_in.clone(), self.number);
+                    tokio::spawn(async move {
+                        if api.wait(&session).await.is_ok() {
+                            // Let live events that are already on their way arrive first.
+                            sleep(Duration::from_millis(500)).await;
+                            let _ = net.send(Net::Idle(number));
+                        }
+                    });
+                }
+            }
+            Net::Down => self.turn.parts.values_mut().for_each(|p| p.broken = true),
+            Net::Gone => {
+                self.gone = true;
+                self.turn.reconnected = false;
+                self.end(Outcome::Failed, Some("The engine stopped. Start a new session.".into())).await;
+            }
+            Net::Idle(number) if number == self.number && self.running => {
+                self.turn.reconnected = true;
+                self.finished().await;
+            }
+            Net::Idle(_) => {}
+            Net::Event(event) if event["data"]["sessionID"] == self.session.as_str() => {
+                self.event(event["type"].as_str().unwrap_or_default(), &event["data"]).await
+            }
+            Net::Event(_) => {}
+        }
+    }
+
+    async fn event(&mut self, kind: &str, data: &Value) {
+        match kind {
+            "session.compaction.ended" => {
+                self.shortening = false;
+                return self.emit(ChatEvent::Shortened);
+            }
+            "session.compaction.failed" if self.shortening => {
+                return self.end(Outcome::Failed, Some(format!("Could not shorten the chat: {}", error_of(data)))).await;
+            }
+            _ if !self.running => return,
+            _ => {}
+        }
+        let message = text_of(data, "assistantMessageID");
+        let part = (message.clone(), data["ordinal"].as_u64().unwrap_or(0));
+        let id = text_of(data, "id");
+        match kind {
+            "session.step.started" => {
+                (self.turn.first_token, self.turn.writing) = (None, Duration::ZERO);
+                self.emit(ChatEvent::Reading);
+            }
+            "session.step.first-token" => self.turn.first_token = Some(Instant::now()),
+            "session.step.streamed" => self.turn.writing = self.turn.first_token.map_or(Duration::ZERO, |t| t.elapsed()),
+            "session.step.ended" => self.measure(&data["tokens"]),
+            "session.reasoning.delta" => self.emit(ChatEvent::Thinking { delta: text_of(data, "delta") }),
+            "session.text.started" => drop(self.turn.parts.entry(part).or_default()),
+            "session.text.delta" if !self.turn.complete.contains(&message) => {
+                let broken = self.turn.reconnected; // an unknown part may have started while disconnected
+                let known = self.turn.parts.entry(part).or_insert(Part { broken, ..Default::default() });
+                if !known.broken {
+                    let delta = text_of(data, "delta");
+                    known.shown += &delta;
+                    self.emit(ChatEvent::Text { message, delta });
+                }
+            }
+            "session.text.ended" if !self.turn.complete.contains(&message) => self.complete_text(part, &text_of(data, "text")),
+            "session.tool.input.started" => self.turn.tools.entry(id).or_default().name = text_of(data, "name"),
+            "session.tool.called" => self.tool_started(id, None, &data["input"]),
+            "session.tool.success" => self.tool_done(id, true, output_of(&data["content"])),
+            "session.tool.failed" => {
+                self.tool_done(id.clone(), false, error_of(data));
+                self.count_failure(&id, error_of(data)).await;
+            }
+            "session.retry.scheduled" if data["attempt"].as_u64() >= Some(3) => self.fail(error_of(data)).await,
+            "permission.asked" => {
+                if let Ok(p) = serde_json::from_value(data.clone()) {
+                    self.permission(p).await;
+                }
+            }
+            "session.execution.succeeded" => self.finished().await,
+            "session.execution.failed" => self.end_early(error_of(data)).await,
+            "session.execution.interrupted" => self.end_early("The reply was interrupted.".into()).await,
+            _ => {}
+        }
+    }
+
+    fn measure(&mut self, tokens: &Value) {
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        let written = n(&tokens["output"]) + n(&tokens["reasoning"]);
+        let used = n(&tokens["input"]) + n(&tokens["cache"]["read"]) + n(&tokens["cache"]["write"]) + written;
+        self.emit(ChatEvent::Context { used, limit: CONTEXT.into() });
+        if self.turn.writing > Duration::from_millis(200) && written > 0 {
+            self.emit(ChatEvent::Speed { tokens_per_second: written as f32 / self.turn.writing.as_secs_f32() });
+        }
+    }
+
+    /// Shows whatever part of a finished text the page does not have yet.
+    fn complete_text(&mut self, part: (String, u64), full: &str) {
+        let known = self.turn.parts.entry(part.clone()).or_default();
+        if let Some(rest) = full.strip_prefix(known.shown.as_str()).filter(|r| !r.is_empty()) {
+            let delta = rest.to_string();
+            known.shown = full.into();
+            self.emit(ChatEvent::Text { message: part.0, delta });
+        }
+    }
+
+    fn tool_started(&mut self, id: String, name: Option<String>, input: &Value) {
+        let tool = self.turn.tools.entry(id.clone()).or_default();
+        if let Some(name) = name {
+            tool.name = name;
+        }
+        tool.input = input.clone();
+        if !std::mem::replace(&mut tool.started, true) {
+            let (name, input) = (tool.name.clone(), tool.input.clone());
+            self.emit(ChatEvent::ToolStarted { id, name, input });
+        }
+    }
+
+    fn tool_done(&mut self, id: String, ok: bool, output: String) {
+        if !std::mem::replace(&mut self.turn.tools.entry(id.clone()).or_default().done, true) {
+            self.emit(ChatEvent::ToolDone { id, ok, output });
+        }
+        if ok {
+            self.turn.last_failed = None;
+        }
+    }
+
+    async fn count_failure(&mut self, id: &str, error: String) {
+        let step = self.turn.tools.get(id).map_or(String::new(), |t| format!("{} {}", t.name, t.input));
+        let count = match self.turn.last_failed.take() {
+            Some((last, count)) if last == step => count + 1,
+            _ => 1,
+        };
+        self.turn.last_failed = Some((step, count));
+        if count >= 3 {
+            self.fail(format!("The same step failed three times, so it was stopped: {error}")).await;
+        }
+    }
+
+    /// Reads the turn's messages to fill in what a lost connection missed.
+    async fn catch_up(&mut self) {
+        let Ok(messages) = self.api.messages(&self.session).await else { return };
+        let this_turn: Vec<Value> = messages.into_iter().take_while(|m| m["type"] != "user").collect();
+        for m in this_turn.iter().rev().filter(|m| m["type"] == "assistant") {
+            let id = text_of(m, "id");
+            let complete = !m["time"]["completed"].is_null();
+            let content = m["content"].as_array().cloned().unwrap_or_default();
+            let known: Vec<u64> = self.turn.parts.keys().filter(|(message, _)| *message == id).map(|(_, n)| *n).collect();
+            for (rank, c) in content.iter().filter(|c| c["type"] == "text").enumerate() {
+                // A text the page has never seen may still be arriving: leave it until the message is complete.
+                if let Some(n) = known.get(rank).copied().or(complete.then_some(rank as u64))
+                    && !self.turn.complete.contains(&id) {
+                        self.complete_text((id.clone(), n), &text_of(c, "text"));
+                    }
+            }
+            if complete {
+                self.turn.complete.insert(id);
+            }
+            for c in content.iter().filter(|c| c["type"] == "tool") {
+                let (id, state) = (text_of(c, "id"), &c["state"]);
+                if state["input"].is_object() {
+                    self.tool_started(id.clone(), Some(text_of(c, "name")), &state["input"]);
+                }
+                match state["status"].as_str() {
+                    Some("completed") => self.tool_done(id, true, output_of(&state["content"])),
+                    Some("error") => self.tool_done(id, false, error_of(state)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    async fn permission(&mut self, p: Permission) {
+        if !self.turn.handled.insert(p.id.clone()) {
+            return;
+        }
+        if policy::auto_allow(&self.dir, &p) {
+            if self.api.allow(&self.session, &p.id).await.is_err() {
+                self.turn.handled.remove(&p.id); // tried again at the next check
+            }
+            return;
+        }
+        // The exact command is in the tool call, which may have been missed or may still be on its way.
+        let source = p.source.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+        let known = |turn: &Turn| source.is_empty() || turn.tools.get(&source).is_some_and(|t| t.started);
+        if !known(&self.turn) {
+            self.catch_up().await;
+            let tries = self.turn.waiting.entry(p.id.clone()).or_default();
+            *tries += 1;
+            if *tries < 3 && !known(&self.turn) {
+                self.turn.handled.remove(&p.id); // looked at again within a second
+                return;
+            }
+        }
+        let ask = ask::describe(&self.dir, &p, self.turn.tools.get(&source).map(|t| &t.input));
+        if self.allow_edits && ask.can_allow_edits && self.ready_to_undo().await.is_ok() {
+            if self.api.allow(&self.session, &p.id).await.is_err() {
+                self.turn.handled.remove(&p.id);
+            }
+            return;
+        }
+        if policy::changes_files(&p) && self.turn.copy.is_none() && !self.turn.no_undo {
+            let (dir, store) = (self.dir.clone(), self.store.clone());
+            let possible = blocking(move || undo::available(&dir, &store).map_err(|e| e.to_string())).await.and_then(|r| r);
+            if let Err(reason) = possible {
+                self.turn.no_undo = true;
+                self.emit(ChatEvent::UndoUnavailable { reason });
+            }
+        }
+        self.turn.asked.insert(p.id.clone(), p);
+        self.emit(ChatEvent::Ask { ask });
+    }
+
+    /// Makes sure this turn's copy exists before anything changes.
+    async fn ready_to_undo(&mut self) -> Result<(), String> {
+        if self.turn.copy.is_some() {
+            return Ok(());
+        }
+        if self.turn.no_undo {
+            return Err("undo is not available".into());
+        }
+        let (dir, store) = (self.dir.clone(), self.store.clone());
+        let made = blocking(move || {
+            let made = undo::take(&dir, &store).map_err(|e| e.to_string());
+            undo::prune(&store, 10);
+            made
+        });
+        match made.await.and_then(|r| r) {
+            Ok(point) => {
+                self.turn.copy = Some(point);
+                Ok(())
+            }
+            Err(reason) => {
+                self.turn.no_undo = true;
+                self.emit(ChatEvent::UndoUnavailable { reason: reason.clone() });
+                Err(reason)
+            }
+        }
+    }
+
+    async fn answer(&mut self, id: &str, answer: Answer) -> Result<(), String> {
+        let Some(p) = self.turn.asked.get(id).cloned() else {
+            return Err("This request is no longer waiting.".into());
+        };
+        let allowed = !matches!(answer, Answer::Deny(_));
+        if let Answer::Deny(reason) = &answer {
+            let reason = reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+            self.api.deny(&self.session, id, reason).await?;
+            self.turn.denied |= reason.is_none();
+        } else {
+            // Only the first failure stops here: the person must know before allowing it without undo.
+            if policy::changes_files(&p) && !self.turn.no_undo
+                && let Err(reason) = self.ready_to_undo().await {
+                    return Err(format!("This cannot be undone: {reason}. Allow again to go ahead without undo."));
+                }
+            self.api.allow(&self.session, id).await?;
+        }
+        self.turn.asked.remove(id);
+        self.emit(ChatEvent::Answered { id: id.into(), allowed });
+        if answer == Answer::AllowEdits && ask::describe(&self.dir, &p, None).can_allow_edits {
+            self.allow_edits = true;
+            for other in self.turn.asked.values().cloned().collect::<Vec<_>>() {
+                if ask::describe(&self.dir, &other, None).can_allow_edits && self.api.allow(&self.session, &other.id).await.is_ok() {
+                    self.turn.asked.remove(&other.id);
+                    self.emit(ChatEvent::Answered { id: other.id, allowed: true });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn undo_list(&mut self) -> Result<Vec<Change>, String> {
+        let point = self.undo.clone().ok_or("There is nothing to undo.")?;
+        blocking(move || undo::changes(&point)).await?
+    }
+
+    async fn undo(&mut self, expected: Vec<Change>) -> Result<(), String> {
+        if self.running {
+            return Err("Wait until the reply is finished, or stop it.".into());
+        }
+        let point = self.undo.clone().ok_or("There is nothing to undo.")?;
+        let (store, list) = (self.store.clone(), expected.clone());
+        let back = blocking(move || undo::restore(&point, &list, &store)).await??;
+        self.undo = Some(back);
+        // Undoing an undo brings back what the model already knows.
+        self.undone = if self.undone.is_some() { None } else { Some(expected) };
+        Ok(())
+    }
+}

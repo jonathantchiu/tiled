@@ -28,6 +28,16 @@ pub enum Unavailable {
     Failed(String),
 }
 
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Unavailable::TooManyFiles => write!(f, "this folder has more than 100,000 files"),
+            Unavailable::DiskNotSupported => write!(f, "this disk does not support instant copies"),
+            Unavailable::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChangeKind {
@@ -135,6 +145,27 @@ pub fn take(dir: &Path, store: &Path) -> Result<Point, Unavailable> {
     }
 }
 
+/// Whether a copy would work, without making one.
+pub fn available(dir: &Path, store: &Path) -> Result<(), Unavailable> {
+    let failed = |e: io::Error| Unavailable::Failed(e.to_string());
+    fs::create_dir_all(store).map_err(failed)?;
+    let store = store.canonicalize().map_err(failed)?;
+    let (files, _) = walk(dir, &store, MOST_FILES).map_err(failed)?.ok_or(Unavailable::TooManyFiles)?;
+    let Some(any) = files.values().next() else { return Ok(()) };
+    let probe = store.join(format!("probe-{}", new_id()));
+    let result = clone(&any.path, &probe);
+    let _ = fs::remove_file(probe);
+    match result {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) => Err(Unavailable::DiskNotSupported),
+        other => other.map_err(failed),
+    }
+}
+
+/// Deletes a copy that is no longer needed.
+pub fn discard(p: &Point) {
+    let _ = fs::remove_dir_all(&p.copy);
+}
+
 /// What is different now, sorted by path.
 pub fn changes(p: &Point) -> Result<Vec<Change>, String> {
     compare(p).map_err(|e| e.to_string())
@@ -191,11 +222,7 @@ pub fn restore(p: &Point, expected: &[Change], store: &Path) -> Result<Point, St
     if changes(p)? != expected {
         return Err("More files changed since this list was made. Look at the new list first.".into());
     }
-    let back = take(&p.dir, store).map_err(|e| match e {
-        Unavailable::TooManyFiles => "The folder now has too many files to undo safely.".to_string(),
-        Unavailable::DiskNotSupported => "This disk does not support undo.".to_string(),
-        Unavailable::Failed(e) => e,
-    })?;
+    let back = take(&p.dir, store).map_err(|e| format!("Undo is not possible now: {e}."))?;
     let undone = back.copy.with_file_name("undone").join(&back.id);
     // Moving new files away first clears shortcuts and folders that took an old file's place.
     let (added, old): (Vec<_>, Vec<_>) = expected.iter().partition(|c| c.kind == ChangeKind::Added);

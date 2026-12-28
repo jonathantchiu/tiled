@@ -1,0 +1,596 @@
+mod common;
+
+use app_lib::{
+    api::Api,
+    ask::Kind,
+    chat::{Answer, Chat, ChatEvent as E, Level, Outcome, Start},
+    undo::{Change, ChangeKind},
+};
+use common::Fake;
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::symlink, path::PathBuf, time::Duration};
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, unbounded_channel},
+    time::{sleep, timeout},
+};
+
+struct Setup {
+    _temp: tempfile::TempDir,
+    fake: Fake,
+    chat: Chat,
+    events: UnboundedReceiver<E>,
+    dir: PathBuf,
+    store: PathBuf,
+}
+
+async fn setup() -> Setup {
+    setup_with(true).await
+}
+
+async fn setup_with(folder: bool) -> Setup {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let (dir, store) = (base.join("project"), base.join("data/undo"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.txt"), "red").unwrap();
+    fs::write(base.join("secret.txt"), "walnut").unwrap();
+    symlink("../secret.txt", dir.join("link.txt")).unwrap();
+    let fake = Fake::start(store.clone(), "a.txt").await;
+    let (tx, events) = unbounded_channel();
+    let start = Start { dir: folder.then(|| dir.clone()), model: "muse".into(), level: Level::High };
+    let chat = Chat::start(Api::new(&fake.url, "pw"), start, store.clone(), tx).await.unwrap();
+    Setup { _temp: temp, fake, chat, events, dir, store }
+}
+
+impl Setup {
+    /// Waits for the first event that fits, returning everything up to it.
+    async fn until(&mut self, what: &str, fits: impl Fn(&E) -> bool) -> Vec<E> {
+        let mut seen = vec![];
+        loop {
+            match timeout(Duration::from_secs(5), self.events.recv()).await {
+                Ok(Some(e)) => {
+                    let hit = fits(&e);
+                    seen.push(e);
+                    if hit {
+                        return seen;
+                    }
+                }
+                _ => panic!("no {what} after {seen:#?}"),
+            }
+        }
+    }
+    async fn asked(&mut self, id: &str) -> app_lib::ask::Ask {
+        match self.until(id, |e| matches!(e, E::Ask { ask } if ask.id == id)).await.pop() {
+            Some(E::Ask { ask }) => ask,
+            _ => unreachable!(),
+        }
+    }
+    async fn ended(&mut self) -> (Vec<E>, Outcome, Option<String>) {
+        let seen = self.until("end", |e| matches!(e, E::Ended { .. })).await;
+        let Some(E::Ended { outcome, error }) = seen.last().cloned() else { unreachable!() };
+        (seen, outcome, error)
+    }
+    async fn nothing_for(&mut self, time: Duration) -> Vec<E> {
+        sleep(time).await;
+        let mut seen = vec![];
+        while let Ok(e) = self.events.try_recv() {
+            seen.push(e);
+        }
+        seen
+    }
+    async fn replied(&self, count: usize) -> Vec<common::Reply> {
+        for _ in 0..100 {
+            if self.fake.replies().len() >= count {
+                return self.fake.replies();
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("only {:?}", self.fake.replies());
+    }
+    fn copies(&self) -> usize {
+        fs::read_dir(&self.store).map(|d| d.count()).unwrap_or(0)
+    }
+}
+
+fn texts(events: &[E]) -> String {
+    events.iter().filter_map(|e| if let E::Text { delta, .. } = e { Some(delta.as_str()) } else { None }).collect()
+}
+
+#[tokio::test]
+async fn a_folder_chat_starts_in_its_folder() {
+    let s = setup().await;
+    let body = &s.fake.requests("/api/session")[0];
+    assert_eq!(body["location"]["directory"], s.dir.to_str().unwrap());
+    assert_eq!(body["model"], json!({ "providerID": "lmstudio", "id": "muse", "variant": "high" }));
+    s.chat.set_model("qwen", Level::Low).await.unwrap();
+    assert_eq!(s.fake.requests("/model")[0]["model"], json!({ "providerID": "lmstudio", "id": "qwen", "variant": "low" }));
+}
+
+#[tokio::test]
+async fn just_chat_denies_every_action_in_an_empty_folder() {
+    let s = setup_with(false).await;
+    let place = PathBuf::from(s.fake.requests("/api/session")[0]["location"]["directory"].as_str().unwrap());
+    assert!(place.starts_with(s.store.parent().unwrap()));
+    assert_eq!(fs::read_dir(place).unwrap().count(), 0);
+    assert_eq!(s.fake.requests("/ses_1")[0]["permissions"], json!([{ "action": "*", "resource": "*", "effect": "deny" }]));
+}
+
+#[tokio::test]
+async fn a_reply_arrives_piece_by_piece() {
+    let mut s = setup().await;
+    s.chat.send("hé").await.unwrap();
+    assert_eq!(s.fake.requests("/prompt")[0]["text"], "hé");
+    let m = json!({ "assistantMessageID": "m1" });
+    s.fake.event("session.step.started", m.clone());
+    s.fake.event("session.step.first-token", m.clone());
+    s.fake.event("session.reasoning.delta", json!({ "assistantMessageID": "m1", "ordinal": 0, "delta": "hm" }));
+    s.fake.text("m1", "Bonjour ");
+    s.fake.text("m1", "été 🌞");
+    s.fake.event("session.text.ended", json!({ "assistantMessageID": "m1", "ordinal": 0, "text": "Bonjour été 🌞" }));
+    sleep(Duration::from_millis(300)).await;
+    s.fake.event("session.step.streamed", m);
+    s.fake.event("session.step.ended", json!({ "assistantMessageID": "m1", "tokens": { "input": 4000, "output": 20, "reasoning": 10, "cache": { "read": 100, "write": 0 } } }));
+    s.fake.finish();
+    let (seen, outcome, _) = s.ended().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(matches!(seen[0], E::Reading));
+    assert_eq!(texts(&seen), "Bonjour été 🌞");
+    assert!(seen.iter().any(|e| matches!(e, E::Thinking { delta } if delta == "hm")));
+    assert!(seen.iter().any(|e| matches!(e, E::Context { used: 4130, limit: 65536 })), "{seen:#?}");
+    let speed = seen.iter().find_map(|e| if let E::Speed { tokens_per_second } = e { Some(*tokens_per_second) } else { None }).unwrap();
+    assert!((40.0..110.0).contains(&speed), "{speed}");
+}
+
+#[tokio::test]
+async fn other_sessions_are_ignored() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.text("m1", "mine");
+    let other = json!({ "type": "session.text.delta", "data": { "sessionID": "ses_2", "assistantMessageID": "m9", "ordinal": 0, "delta": "theirs" } });
+    s.fake.raw(&other);
+    s.fake.finish();
+    assert_eq!(texts(&s.ended().await.0), "mine");
+}
+
+#[tokio::test]
+async fn tools_are_shown_with_their_output() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    let id = |extra: Value| {
+        let mut v = json!({ "assistantMessageID": "m1", "id": "t1" });
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
+    s.fake.event("session.tool.input.started", id(json!({ "name": "shell" })));
+    s.fake.event("session.tool.called", id(json!({ "input": { "command": "ls && pwd" } })));
+    let source = json!({ "type": "tool", "messageID": "m1", "id": "t1" });
+    s.fake.event("permission.asked", json!({ "id": "p1", "action": "shell", "resources": ["ls", "pwd"], "source": source }));
+    s.fake.state.lock().unwrap().pending.push(json!({ "id": "p1", "sessionID": "ses_1", "action": "shell", "resources": ["ls", "pwd"], "source": source }));
+    let ask = s.asked("p1").await;
+    assert_eq!((ask.kind, ask.detail), (Kind::Command, vec!["ls && pwd".to_string()]));
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    s.fake.event("session.tool.success", id(json!({ "content": [{ "type": "text", "text": "a.txt\n" }] })));
+    s.fake.finish();
+    let (seen, ..) = s.ended().await;
+    assert!(seen.iter().any(|e| matches!(e, E::ToolDone { id, ok: true, output } if id == "t1" && output == "a.txt\n")), "{seen:#?}");
+}
+
+#[tokio::test]
+async fn safe_reads_are_answered_without_asking() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.ask("p1", "read", &["a.txt"], Value::Null, false);
+    assert_eq!(s.replied(1).await[0].body["decision"], "once");
+    s.fake.finish();
+    let (seen, ..) = s.ended().await;
+    assert!(!seen.iter().any(|e| matches!(e, E::Ask { .. })), "{seen:#?}");
+    assert_eq!(s.copies(), 0);
+}
+
+#[tokio::test]
+async fn an_outside_read_is_asked() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.ask("p1", "read", &["link.txt"], Value::Null, false);
+    assert_eq!(s.asked("p1").await.kind, Kind::Outside);
+    sleep(Duration::from_millis(1500)).await;
+    assert!(s.fake.replies().is_empty());
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    assert_eq!(s.fake.replies()[0].body["decision"], "once");
+    assert_eq!(s.copies(), 0, "reading needs no copy");
+}
+
+#[tokio::test]
+async fn the_copy_is_made_before_the_first_approved_change() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    assert_eq!(s.copies(), 0);
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    assert_eq!(s.fake.replies()[0].copied.as_deref(), Some("red"));
+    fs::write(s.dir.join("a.txt"), "blue").unwrap();
+
+    // A second change in the same turn keeps the first copy.
+    s.fake.edit("p2", "a.txt");
+    s.asked("p2").await;
+    s.chat.answer("p2", Answer::Allow).await.unwrap();
+    assert_eq!(s.fake.replies()[1].copied.as_deref(), Some("red"));
+    assert_eq!(s.copies(), 1);
+    s.fake.finish();
+    let (seen, ..) = s.ended().await;
+    let expected = vec![Change { path: "a.txt".into(), kind: ChangeKind::Changed }];
+    assert!(seen.iter().any(|e| matches!(e, E::UndoReady { changes } if *changes == expected)), "{seen:#?}");
+
+    assert_eq!(s.chat.undo_list().await.unwrap(), expected);
+    s.chat.undo(expected.clone()).await.unwrap();
+    assert_eq!(fs::read_to_string(s.dir.join("a.txt")).unwrap(), "red");
+    // The model must not believe its edit is still there.
+    s.chat.send("next").await.unwrap();
+    let text = s.fake.requests("/prompt")[1]["text"].as_str().unwrap().to_string();
+    assert!(text.starts_with("next") && text.contains("undid") && text.contains("a.txt"), "{text}");
+    assert!(s.chat.undo(expected).await.is_err(), "undo during a reply");
+}
+
+#[tokio::test]
+async fn undo_can_be_undone_from_the_chat() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    fs::write(s.dir.join("a.txt"), "blue").unwrap();
+    s.fake.finish();
+    s.ended().await;
+    for expected in ["red", "blue"] {
+        s.chat.undo(s.chat.undo_list().await.unwrap()).await.unwrap();
+        assert_eq!(fs::read_to_string(s.dir.join("a.txt")).unwrap(), expected);
+    }
+    // Back where the model left it, so there is nothing to tell it.
+    s.chat.send("next").await.unwrap();
+    assert_eq!(s.fake.requests("/prompt")[1]["text"], "next");
+}
+
+#[tokio::test]
+async fn a_turn_without_changes_leaves_no_copy() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.ask("p1", "shell", &["ls"], Value::Null, false);
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    s.fake.finish();
+    let (seen, ..) = s.ended().await;
+    assert!(!seen.iter().any(|e| matches!(e, E::UndoReady { .. })));
+    assert_eq!(s.copies(), 0);
+}
+
+#[tokio::test]
+async fn denied_changes_make_no_copy() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::Deny(None)).await.unwrap();
+    assert_eq!(s.fake.replies()[0].body, json!({ "decision": "reject" }));
+    let (seen, outcome, _) = s.ended().await;
+    assert_eq!(outcome, Outcome::Denied);
+    assert!(seen.iter().any(|e| matches!(e, E::Answered { id, allowed: false } if id == "p1")));
+    assert_eq!(s.copies(), 0);
+}
+
+#[tokio::test]
+async fn deny_with_a_reason_sends_it() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::Deny(Some("use b.txt".into()))).await.unwrap();
+    assert_eq!(s.fake.replies()[0].body, json!({ "decision": "reject", "message": "use b.txt" }));
+    s.fake.text("m2", "ok");
+    s.fake.finish();
+    let (seen, outcome, _) = s.ended().await;
+    assert_eq!((texts(&seen).as_str(), outcome), ("ok", Outcome::Done));
+    // A blank reason is no reason.
+    s.chat.send("again").await.unwrap();
+    s.fake.edit("p2", "a.txt");
+    s.asked("p2").await;
+    s.chat.answer("p2", Answer::Deny(Some("  ".into()))).await.unwrap();
+    assert_eq!(s.ended().await.1, Outcome::Denied);
+}
+
+#[tokio::test]
+async fn allow_edits_covers_edits_only() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::AllowEdits).await.unwrap();
+    s.fake.edit("p2", "new.txt");
+    assert_eq!(s.replied(2).await[1].body["decision"], "once");
+
+    s.fake.ask("p3", "shell", &["ls"], Value::Null, false);
+    s.asked("p3").await;
+    s.fake.edit("p4", "link.txt");
+    assert_eq!(s.asked("p4").await.kind, Kind::Outside);
+    s.fake.edit("p5", ".env");
+    assert_eq!(s.asked("p5").await.kind, Kind::Secret);
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(s.fake.replies().len(), 2);
+    s.fake.finish();
+    s.ended().await;
+
+    // It lasts for the chat, and the next turn still gets its own copy first.
+    s.chat.send("more").await.unwrap();
+    s.fake.edit("p6", "a.txt");
+    assert_eq!(s.replied(3).await[2].copied.as_deref(), Some("red"));
+}
+
+#[tokio::test]
+async fn allow_edits_on_something_else_allows_only_that() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.ask("p1", "shell", &["ls"], Value::Null, false);
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::AllowEdits).await.unwrap();
+    s.fake.edit("p2", "a.txt");
+    s.asked("p2").await;
+}
+
+#[tokio::test]
+async fn a_request_missed_by_the_live_connection_is_found_once() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.ask("p1", "read", &["link.txt"], Value::Null, true);
+    let start = std::time::Instant::now();
+    s.asked("p1").await;
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let later = s.nothing_for(Duration::from_millis(2500)).await;
+    assert!(!later.iter().any(|e| matches!(e, E::Ask { .. })), "{later:#?}");
+}
+
+#[tokio::test]
+async fn a_request_the_engine_drops_disappears() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.fake.state.lock().unwrap().pending.clear();
+    s.until("answered", |e| matches!(e, E::Answered { id, allowed: false } if id == "p1")).await;
+    assert!(s.chat.answer("p1", Answer::Allow).await.is_err());
+}
+
+#[tokio::test]
+async fn an_answer_counts_once() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    assert!(s.chat.answer("p1", Answer::Allow).await.is_err());
+    assert!(s.chat.answer("nope", Answer::Allow).await.is_err());
+    assert_eq!(s.fake.replies().len(), 1);
+}
+
+#[tokio::test]
+async fn a_dropped_connection_is_restored() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.text("m1", "one ");
+    s.until("text", |e| matches!(e, E::Text { .. })).await;
+    s.fake.drop_events();
+    sleep(Duration::from_millis(50)).await;
+    s.fake.text("m1", "two "); // nobody hears this
+    s.fake.state.lock().unwrap().messages = vec![
+        json!({ "type": "assistant", "id": "m1", "time": {}, "content": [{ "type": "text", "text": "one two " }] }),
+        json!({ "type": "user", "id": "u1", "text": "hi" }),
+    ];
+    sleep(Duration::from_millis(1000)).await;
+    s.fake.text("m1", "three");
+    s.fake.event("session.text.ended", json!({ "assistantMessageID": "m1", "ordinal": 0, "text": "one two three" }));
+    s.fake.event("session.text.started", json!({ "assistantMessageID": "m2", "ordinal": 0 }));
+    s.fake.text("m2", "four");
+    s.fake.finish();
+    let (seen, outcome, _) = s.ended().await;
+    assert_eq!((texts(&seen).as_str(), outcome), ("two threefour", Outcome::Done), "{seen:#?}");
+}
+
+#[tokio::test]
+async fn an_end_missed_while_disconnected_is_noticed() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.text("m1", "one ");
+    s.until("text", |e| matches!(e, E::Text { .. })).await;
+    s.fake.drop_events();
+    sleep(Duration::from_millis(50)).await;
+    s.fake.finish();
+    s.fake.state.lock().unwrap().messages = vec![
+        json!({ "type": "assistant", "id": "m2", "time": { "completed": 2 }, "content": [{ "type": "text", "text": "done" }] }),
+        json!({ "type": "assistant", "id": "m1", "time": { "completed": 1 }, "content": [{ "type": "text", "text": "one two" }] }),
+        json!({ "type": "user", "id": "u1", "text": "hi" }),
+        json!({ "type": "assistant", "id": "m0", "time": { "completed": 1 }, "content": [{ "type": "text", "text": "an earlier turn" }] }),
+    ];
+    let (seen, outcome, _) = s.ended().await;
+    assert_eq!((texts(&seen).as_str(), outcome), ("twodone", Outcome::Done), "{seen:#?}");
+}
+
+#[tokio::test]
+async fn an_engine_that_stops_ends_the_turn() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.fake.die();
+    let (_, outcome, error) = s.ended().await;
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(error.unwrap().contains("engine"));
+    assert!(s.fake.replies().is_empty());
+    assert!(s.chat.answer("p1", Answer::Allow).await.is_err());
+    assert_eq!(s.copies(), 0);
+}
+
+#[tokio::test]
+async fn the_same_failing_step_three_times_stops_the_turn() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    let fail = |id: &str, command: &str| {
+        s.fake.event("session.tool.input.started", json!({ "assistantMessageID": "m", "id": id, "name": "shell" }));
+        s.fake.event("session.tool.called", json!({ "assistantMessageID": "m", "id": id, "input": { "command": command } }));
+        s.fake.event("session.tool.failed", json!({ "assistantMessageID": "m", "id": id, "error": { "type": "x", "message": "no such file" } }));
+    };
+    fail("t1", "cat x");
+    fail("t2", "cat x");
+    fail("t3", "cat y");
+    fail("t4", "cat x");
+    fail("t5", "cat x");
+    sleep(Duration::from_millis(300)).await;
+    assert!(s.fake.requests("/interrupt").is_empty());
+    fail("t6", "cat x");
+    let (seen, outcome, error) = s.ended().await;
+    assert_eq!(outcome, Outcome::Failed);
+    let error = error.unwrap();
+    assert!(error.contains("three times") && error.contains("no such file"), "{error}");
+    assert_eq!(seen.iter().filter(|e| matches!(e, E::ToolDone { ok: false, .. })).count(), 6);
+    assert_eq!(s.fake.requests("/interrupt").len(), 1);
+}
+
+#[tokio::test]
+async fn stop_ends_the_turn_and_its_requests() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.stop().await.unwrap();
+    assert_eq!(s.ended().await.1, Outcome::Stopped);
+    assert!(s.chat.answer("p1", Answer::Allow).await.is_err());
+    s.chat.stop().await.unwrap(); // nothing to stop is fine
+    s.chat.send("again").await.unwrap();
+}
+
+#[tokio::test]
+async fn only_one_turn_runs_at_a_time() {
+    let mut s = setup().await;
+    s.chat.send("one").await.unwrap();
+    assert!(s.chat.send("two").await.is_err());
+    s.fake.finish();
+    s.ended().await;
+    s.fake.state.lock().unwrap().refuse_prompts = true;
+    assert!(s.chat.send("three").await.is_err());
+    s.fake.state.lock().unwrap().refuse_prompts = false;
+    s.chat.send("four").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_model_that_cannot_be_reached_is_reported() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    for attempt in 1..=3 {
+        s.fake.event("session.retry.scheduled", json!({ "assistantMessageID": "m", "attempt": attempt, "at": 0, "error": { "type": "x", "message": "connection refused" } }));
+    }
+    let (_, outcome, error) = s.ended().await;
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(error.unwrap().contains("connection refused"));
+}
+
+#[tokio::test]
+async fn a_failed_turn_says_why() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.event("session.execution.failed", json!({ "error": { "type": "x", "message": "out of memory" } }));
+    let (_, outcome, error) = s.ended().await;
+    assert_eq!((outcome, error.as_deref()), (Outcome::Failed, Some("out of memory")));
+}
+
+#[tokio::test]
+async fn shortening_is_reported() {
+    let mut s = setup().await;
+    s.chat.shorten().await.unwrap();
+    assert_eq!(s.fake.requests("/compact").len(), 1);
+    assert!(s.chat.send("hi").await.is_err(), "still shortening");
+    s.fake.event("session.compaction.ended", json!({ "reason": "manual", "text": "summary" }));
+    s.until("shortened", |e| matches!(e, E::Shortened)).await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.finish();
+    s.ended().await;
+    s.chat.shorten().await.unwrap();
+    s.fake.event("session.compaction.failed", json!({ "reason": "manual", "error": { "type": "x", "message": "too short" } }));
+    let (_, outcome, error) = s.ended().await;
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(error.unwrap().contains("too short"));
+}
+
+#[tokio::test]
+async fn undo_that_is_not_possible_is_said_before_asking() {
+    let mut s = setup().await;
+    // A file where the copies should go makes every copy fail.
+    fs::create_dir_all(s.store.parent().unwrap()).unwrap();
+    fs::write(&s.store, "in the way").unwrap();
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    let seen = s.until("ask", |e| matches!(e, E::Ask { .. })).await;
+    assert!(seen.iter().any(|e| matches!(e, E::UndoUnavailable { .. })), "{seen:#?}");
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    assert_eq!(s.fake.replies().len(), 1);
+}
+
+#[tokio::test]
+async fn a_copy_that_fails_late_needs_a_second_yes() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    let _ = fs::remove_dir_all(&s.store);
+    fs::write(&s.store, "in the way").unwrap();
+    assert!(s.chat.answer("p1", Answer::Allow).await.unwrap_err().contains("undo"));
+    assert!(s.fake.replies().is_empty());
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    assert_eq!(s.fake.replies().len(), 1);
+}
+
+/// The live event was missed, so the exact command comes from the session's messages.
+#[tokio::test]
+async fn a_missed_command_is_still_shown_exactly() {
+    let mut s = setup().await;
+    {
+        let mut state = s.fake.state.lock().unwrap();
+        let tool = json!({ "type": "tool", "id": "t1", "name": "shell", "state": { "status": "running", "input": { "command": "ls && pwd" } } });
+        state.messages = vec![json!({ "type": "assistant", "id": "m1", "time": {}, "content": [tool] }), json!({ "type": "user", "id": "u1" })];
+        let source = json!({ "type": "tool", "messageID": "m1", "id": "t1" });
+        state.pending.push(json!({ "id": "p1", "sessionID": "ses_1", "action": "shell", "resources": ["ls", "pwd"], "source": source }));
+    }
+    s.chat.send("hi").await.unwrap();
+    assert_eq!(s.asked("p1").await.detail, ["ls && pwd"]);
+}
+
+/// The once-a-second check can see a request before its tool call arrives.
+#[tokio::test]
+async fn a_request_seen_too_early_waits_for_its_command() {
+    let mut s = setup().await;
+    let source = json!({ "type": "tool", "messageID": "m1", "id": "t1" });
+    let p = json!({ "id": "p1", "sessionID": "ses_1", "action": "shell", "resources": ["ls", "pwd"], "source": source });
+    s.fake.state.lock().unwrap().pending.push(p.clone());
+    s.chat.send("hi").await.unwrap();
+    let early = s.nothing_for(Duration::from_millis(400)).await;
+    assert!(!early.iter().any(|e| matches!(e, E::Ask { .. })), "{early:#?}");
+    s.fake.event("session.tool.input.started", json!({ "assistantMessageID": "m1", "id": "t1", "name": "shell" }));
+    s.fake.event("session.tool.called", json!({ "assistantMessageID": "m1", "id": "t1", "input": { "command": "ls && pwd" } }));
+    s.fake.event("permission.asked", p);
+    assert_eq!(s.asked("p1").await.detail, ["ls && pwd"]);
+}
+
+#[tokio::test]
+async fn a_request_without_a_known_command_is_still_asked() {
+    let mut s = setup().await;
+    let source = json!({ "type": "tool", "messageID": "m1", "id": "t1" });
+    s.fake.state.lock().unwrap().pending.push(json!({ "id": "p1", "sessionID": "ses_1", "action": "shell", "resources": ["ls", "pwd"], "source": source }));
+    s.chat.send("hi").await.unwrap();
+    assert_eq!(s.asked("p1").await.detail, ["ls", "pwd"]);
+}
+
+/// The next step of the reply would load a second model, and both do not fit in memory.
+#[tokio::test]
+async fn the_model_stays_the_same_during_a_reply() {
+    let s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    assert!(s.chat.set_model("qwen", Level::Low).await.is_err());
+    assert!(s.fake.requests("/model").is_empty());
+}

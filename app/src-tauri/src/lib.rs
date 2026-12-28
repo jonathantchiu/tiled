@@ -1,4 +1,6 @@
+pub mod api;
 pub mod ask;
+pub mod chat;
 pub mod engine;
 pub mod models;
 pub mod policy;
