@@ -1,6 +1,6 @@
 import { button, el, rich } from './dom.ts'
 import type { Entry } from './state.ts'
-import { clock, patchLines, visible } from './text.ts'
+import { changeRows, clock, patchLines, visible } from './text.ts'
 import type { Answer, Change } from './types.ts'
 
 export interface Actions {
@@ -24,9 +24,24 @@ function output(text: string): HTMLElement | null {
 }
 
 function changeList(changes: Change[], words: Record<Change['kind'], string>): HTMLElement {
-  const list = el('ul', 'files', ...changes.slice(0, 50).map(c => el('li', '', el('span', c.kind, words[c.kind]), ' ' + visible(c.path))))
-  if (changes.length > 50) list.append(el('li', '', `and ${changes.length - 50} more`))
+  const list = el('ul', 'files', ...changeRows(changes).map(c => el('li', '', el('span', c.kind, words[c.kind]), ' ' + visible(c.text))))
   return list
+}
+
+/** A block that scrolls when it is long. It has `data-seen` once all of it was on screen, and says how much is not. */
+function exact(block: HTMLElement): HTMLElement[] {
+  const more = el('p', 'c-dim')
+  const look = () => {
+    if (!block.clientHeight) return
+    const left = block.scrollHeight - block.scrollTop - block.clientHeight
+    if (left < 4) block.dataset.seen = ''
+    more.hidden = left < 4
+    more.textContent = `${many(Math.ceil(left / parseFloat(getComputedStyle(block).lineHeight)), 'more line')} below${'seen' in block.dataset ? '' : ' · y scrolls down first'}`
+  }
+  more.hidden = true
+  block.onscroll = look
+  new ResizeObserver(look).observe(block)
+  return [block, more]
 }
 
 function askBox(e: Extract<Entry, { kind: 'ask' }>, does: Actions): HTMLElement {
@@ -34,11 +49,11 @@ function askBox(e: Extract<Entry, { kind: 'ask' }>, does: Actions): HTMLElement 
   const box = el('div', 'ask', el('b', '', visible(ask.title)))
   box.setAttribute('role', 'group')
   box.setAttribute('aria-label', ask.title)
-  for (const d of ask.detail) box.append(el('pre', 'exact', visible(d)))
-  if (ask.patch) box.append(el('div', 'exact patch', ...patchLines(ask.patch).map(l => el('div', l.kind, visible(l.text)))))
+  for (const d of ask.detail) box.append(...exact(el('pre', 'exact', visible(d))))
+  if (ask.patch) box.append(...exact(el('div', 'exact patch', ...patchLines(ask.patch).map(l => el('div', l.kind, visible(l.text))))))
   if (ask.files.length > 1) box.append(el('p', '', 'Files: ' + visible(ask.files.join(', '))))
   if (ask.warning) box.append(el('p', 'warn', visible(ask.warning)))
-  if (does.noUndo() && (ask.kind === 'edit' || ask.kind === 'command')) box.append(el('p', 'warn', `Undo is not available: ${does.noUndo()}.`))
+  if (does.noUndo() && ask.canChange) box.append(el('p', 'warn', `Undo is not available: ${does.noUndo()}.`))
   const error = el('p', 'warn')
   error.setAttribute('role', 'alert')
 
@@ -85,6 +100,7 @@ function undoBox(e: Extract<Entry, { kind: 'undo' }>, does: Actions): HTMLElemen
     const row = el('div', 'row', button('y', 'change back', () => does.undo(e.preview)), button('', 'keep as it is', does.keep))
     return el('div', 'undo', el('b', '', 'This will change back:'), changeList(e.preview, words), moved, row)
   }
+  if (e.stage === 'busy') return el('div', 'undo', el('b', '', 'Changing files back…'))
   const title = e.undone ? 'Changed back.' : `${many(e.changes.length, 'file')} changed`
   const list = e.undone ? null : changeList(e.changes, { changed: 'changed', deleted: 'deleted', added: 'new' })
   return el('div', 'undo', el('b', '', title), list, e.stage === 'offer' && el('div', 'row', button('', e.undone ? 'bring the changes back' : 'undo', does.askUndo)))

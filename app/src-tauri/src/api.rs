@@ -1,7 +1,7 @@
 use crate::{chat::Level, engine::Engine, policy::Permission};
 use futures_util::StreamExt;
 use reqwest::{Client, Method, Response};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -11,6 +11,14 @@ pub struct Api {
     url: String,
     password: String,
     http: Client,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Job {
+    pub id: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    pub status: String,
 }
 
 const QUICK: Duration = Duration::from_secs(30);
@@ -87,6 +95,22 @@ impl Api {
 
     pub async fn pending(&self, session: &str) -> Result<Vec<Permission>, String> {
         Api::read(self.call(Method::GET, &format!("/api/session/{session}/permission"), None, Some(QUICK)).await?).await
+    }
+
+    /// The folder the engine is really working in.
+    pub async fn folder(&self, session: &str) -> Result<String, String> {
+        let info: Value = Api::read(self.call(Method::GET, &format!("/api/session/{session}"), None, Some(QUICK)).await?).await?;
+        info["location"]["directory"].as_str().map(str::to_string).ok_or_else(|| "The engine did not name the chat's folder.".into())
+    }
+
+    /// Commands that go on in the background: those still running, and those whose result the model has not read yet.
+    pub async fn jobs(&self, session: &str) -> Result<Vec<Job>, String> {
+        Api::read(self.call(Method::GET, &format!("/api/experimental/job?sessionID={session}"), None, Some(QUICK)).await?).await
+    }
+
+    /// Ends a background command without telling the model.
+    pub async fn cancel(&self, job: &str) -> Result<(), String> {
+        self.post(&format!("/api/experimental/job/{job}/cancel?quiet=true"), None).await
     }
 
     pub async fn allow(&self, session: &str, request: &str) -> Result<(), String> {

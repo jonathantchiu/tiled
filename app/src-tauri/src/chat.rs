@@ -62,6 +62,8 @@ pub enum ChatEvent {
     ToolDone { id: String, ok: bool, output: String },
     Ask { ask: Ask },
     Answered { id: String, allowed: bool },
+    /// The model has finished writing, but commands it started still run.
+    Background { commands: Vec<String> },
     UndoReady { changes: Vec<Change> },
     UndoUnavailable { reason: String },
     Context { used: u64, limit: u64 },
@@ -86,6 +88,7 @@ enum Command {
     Shorten(Reply<()>),
     UndoList(Reply<Vec<Change>>),
     Undo(Vec<Change>, Reply<()>),
+    Leave,
 }
 
 enum Net {
@@ -125,6 +128,11 @@ impl Chat {
             Ok(Ok(())) => Ok(Chat { session, commands }),
             _ => Err("The engine did not open a live connection.".into()),
         }
+    }
+
+    /// Ends the chat now, whoever still holds on to it. Nothing is answered afterwards.
+    pub fn leave(&self) {
+        let _ = self.commands.send(Command::Leave);
     }
 
     pub fn session(&self) -> &str {
@@ -221,6 +229,14 @@ struct Turn {
     failure: Option<String>,
     last_failed: Option<(String, u32)>,
     give_up: Option<Instant>,
+    /// The model has finished, but commands it started may still run.
+    background: bool,
+    /// The background commands the page knows about.
+    still: Vec<String>,
+    /// Looks in a row that found no running command.
+    quiet: u32,
+    /// Ended for good: the engine must not go on by itself.
+    over: bool,
     first_token: Option<Instant>,
     writing: Duration,
 }
@@ -243,6 +259,8 @@ struct Task {
     /// Files changed back by an undo that the model has not been told about.
     undone: Option<Vec<Change>>,
 }
+
+const MOVED: &str = "The chat was moved to another folder, so it was stopped. Start a new session.";
 
 fn text_of(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_string()
@@ -297,8 +315,8 @@ impl Task {
         loop {
             tokio::select! {
                 command = inbox.recv() => match command {
+                    None | Some(Command::Leave) => break,
                     Some(command) => self.command(command).await,
-                    None => break,
                 },
                 Some(message) = net.recv() => self.net(message).await,
                 _ = tick.tick(), if self.running || self.shortening => self.check().await,
@@ -306,6 +324,7 @@ impl Task {
         }
         if self.running {
             let _ = self.api.interrupt(&self.session).await;
+            self.end_background().await;
         }
     }
 
@@ -318,6 +337,7 @@ impl Task {
             Command::Shorten(r) => drop(r.send(self.shorten().await)),
             Command::UndoList(r) => drop(r.send(self.undo_list().await)),
             Command::Undo(expected, r) => drop(r.send(self.undo(expected).await)),
+            Command::Leave => {}
         }
     }
 
@@ -352,6 +372,11 @@ impl Task {
             return Ok(());
         }
         self.turn.stopped = true;
+        if self.turn.background {
+            // The engine is idle, so it would not confirm anything.
+            self.end_early(String::new()).await;
+            return Ok(());
+        }
         self.interrupt().await
     }
 
@@ -389,7 +414,12 @@ impl Task {
         if self.turn.reconnected {
             self.catch_up().await;
         }
-        (self.running, self.shortening) = (false, false);
+        (self.running, self.shortening, self.turn.background) = (false, false, false);
+        if outcome != Outcome::Done && !self.gone {
+            // Before looking at the changes, so that nothing changes afterwards.
+            self.turn.over = true;
+            self.end_background().await;
+        }
         for id in std::mem::take(&mut self.turn.asked).into_keys() {
             self.emit(ChatEvent::Answered { id, allowed: false });
         }
@@ -421,10 +451,65 @@ impl Task {
 
     async fn finished(&mut self) {
         if self.turn.denied || self.turn.stopped || self.turn.failure.is_some() {
-            self.end_early(String::new()).await;
-        } else {
-            self.end(Outcome::Done, None).await;
+            return self.end_early(String::new()).await;
         }
+        match self.api.jobs(&self.session).await {
+            Ok(jobs) if jobs.is_empty() => self.end(Outcome::Done, None).await,
+            _ => {
+                self.turn.background = true;
+                self.look_at_background().await;
+            }
+        }
+    }
+
+    /// The engine moves slow commands to the background and goes on by itself when they finish.
+    /// Until then the turn stays open, so that it can be stopped and undone as a whole.
+    async fn look_at_background(&mut self) {
+        let Ok(jobs) = self.api.jobs(&self.session).await else { return };
+        let still: Vec<String> = jobs.iter().filter(|j| j.status == "running").map(|j| j.command.clone().unwrap_or_default()).collect();
+        if still.is_empty() {
+            // The engine needs a moment to go on, and longer when it still has a result to read.
+            self.turn.quiet += 1;
+            if self.turn.quiet >= if jobs.is_empty() { 2 } else { 10 } {
+                self.end(Outcome::Done, None).await;
+            }
+            return;
+        }
+        self.turn.quiet = 0;
+        if still != self.turn.still {
+            self.turn.still = still.clone();
+            self.emit(ChatEvent::Background { commands: still });
+        }
+    }
+
+    async fn end_background(&self) {
+        for job in self.api.jobs(&self.session).await.unwrap_or_default() {
+            let _ = self.api.cancel(&job.id).await;
+        }
+    }
+
+    /// The engine went on by itself, for example because a background command finished.
+    async fn went_on(&mut self) {
+        if self.turn.over {
+            let _ = self.api.interrupt(&self.session).await;
+        } else if self.running {
+            (self.turn.background, self.turn.quiet) = (false, 0);
+            self.turn.still.clear();
+        } else {
+            self.turn = Turn::default();
+            self.number += 1;
+            self.running = true;
+            self.emit(ChatEvent::Reading);
+        }
+    }
+
+    /// Requests name files relative to the folder the engine works in. It must be the chat's own.
+    async fn at_home(&mut self) -> Result<bool, String> {
+        let home = self.api.folder(&self.session).await? == self.dir.display().to_string();
+        if !home {
+            self.fail(MOVED.into()).await;
+        }
+        Ok(home)
     }
 
     /// Once a second: finds requests whose live event was missed or that no longer wait.
@@ -443,6 +528,9 @@ impl Task {
         }
         for p in pending {
             self.permission(p).await;
+        }
+        if self.turn.background {
+            self.look_at_background().await;
         }
     }
 
@@ -491,6 +579,7 @@ impl Task {
             "session.compaction.failed" if self.shortening => {
                 return self.end(Outcome::Failed, Some(format!("Could not shorten the chat: {}", error_of(data)))).await;
             }
+            "session.execution.started" if !self.shortening => return self.went_on().await,
             _ if !self.running => return,
             _ => {}
         }
@@ -627,6 +716,14 @@ impl Task {
         if !self.turn.handled.insert(p.id.clone()) {
             return;
         }
+        match self.at_home().await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => {
+                self.turn.handled.remove(&p.id); // tried again at the next check
+                return;
+            }
+        }
         if policy::auto_allow(&self.dir, &p) {
             if self.api.allow(&self.session, &p.id).await.is_err() {
                 self.turn.handled.remove(&p.id); // tried again at the next check
@@ -701,6 +798,9 @@ impl Task {
             self.api.deny(&self.session, id, reason).await?;
             self.turn.denied |= reason.is_none();
         } else {
+            if !self.at_home().await? {
+                return Err(MOVED.into());
+            }
             // Only the first failure stops here: the person must know before allowing it without undo.
             if policy::changes_files(&p) && !self.turn.no_undo
                 && let Err(reason) = self.ready_to_undo().await {

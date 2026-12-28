@@ -4,7 +4,7 @@ import { answerKey, empty, explain, reduce, type ChatState, type Entry, type Pag
 import type { Ask } from '../src/types.ts'
 
 const ask = (id: string, extra: Partial<Ask> = {}): Ask => ({
-  id, kind: 'command', title: 'Run this command?', detail: ['ls'], patch: null, files: [], canAllowEdits: false, warning: null, ...extra,
+  id, kind: 'command', title: 'Run this command?', detail: ['ls'], patch: null, files: [], canAllowEdits: false, canChange: true, warning: null, ...extra,
 })
 /** Runs events one second apart. */
 const run = (...events: PageEvent[]) => events.reduce((s, e, i) => reduce(s, e, 1000 * (i + 1)), empty())
@@ -133,7 +133,7 @@ test('a message that could not be sent is taken back', () => {
 })
 
 test('y and n answer only when nothing is being typed', () => {
-  const ok = { key: 'y', repeat: false, modifier: false, typing: false, boxEmpty: true, waitingMs: 2000 }
+  const ok = { key: 'y', repeat: false, modifier: false, typing: false, boxEmpty: true, waitingMs: 2000, unseen: false }
   assert.equal(answerKey(ok), 'allow')
   assert.equal(answerKey({ ...ok, key: 'n' }), 'deny')
   assert.equal(answerKey({ ...ok, boxEmpty: false }), null)
@@ -143,6 +143,8 @@ test('y and n answer only when nothing is being typed', () => {
   assert.equal(answerKey({ ...ok, repeat: true }), null)
   assert.equal(answerKey({ ...ok, modifier: true }), null)
   assert.equal(answerKey({ ...ok, key: 'x' }), null)
+  assert.equal(answerKey({ ...ok, unseen: true }), 'more') // part of the request was never on screen
+  assert.equal(answerKey({ ...ok, key: 'n', unseen: true }), 'deny')
 })
 
 test('problems say what to do', () => {
@@ -151,10 +153,31 @@ test('problems say what to do', () => {
   const low = explain({ kind: 'lowMemory', info: { freePercent: 20, swapUsedMb: 9000 } }, 'muse 1.5')
   assert.match(low.text, /20%/)
   assert.equal(low.offer, 'anyway')
-  assert.match(explain({ kind: 'failed', info: 'boom' }, 'muse 1.5').text, /boom/)
+  assert.deepEqual(explain({ kind: 'failed', info: 'boom' }, 'muse 1.5'), { text: 'boom', offer: 'both' })
 })
 
 test('a step cut off by the end of a turn stops looking busy', () => {
   const s = run({ type: 'sent', text: 'hi' }, { type: 'toolStarted', id: 't', name: 'shell', input: { command: 'sleep 9' } }, { type: 'ended', outcome: 'stopped', error: null })
   assert.equal(find(s, 'tool').ok, false)
+})
+
+test('an undo cannot be started twice', () => {
+  const changes = [{ path: 'a.txt', kind: 'changed' as const }]
+  let s = run({ type: 'sent', text: '1' }, { type: 'undoReady', changes }, { type: 'ended', outcome: 'done', error: null }, { type: 'undoList', changes })
+  s = reduce(s, { type: 'undoing' }, 1)
+  assert.equal(find(s, 'undo').stage, 'busy')
+  s = reduce(s, { type: 'undone' }, 1)
+  assert.deepEqual([find(s, 'undo').stage, find(s, 'undo').undone], ['offer', true])
+})
+
+test('a command in the background keeps the turn open', () => {
+  let s = run({ type: 'sent', text: 'build' }, { type: 'text', message: 'm', delta: 'wait' }, { type: 'background', commands: ['make'] })
+  assert.equal(s.busy?.what, 'background')
+  s = reduce(s, { type: 'reading' }, 9000)
+  assert.equal(s.busy?.what, 'reading')
+})
+
+test('a turn the engine starts by itself can be stopped', () => {
+  const s = run({ type: 'sent', text: 'hi' }, { type: 'undoUnavailable', reason: 'big' }, { type: 'ended', outcome: 'done', error: null }, { type: 'reading' })
+  assert.equal(s.busy?.what, 'reading')
 })

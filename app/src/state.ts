@@ -7,11 +7,11 @@ export type Entry =
   | { kind: 'tool'; id: string; label: string; output: string | null; ok: boolean | null }
   | { kind: 'ask'; ask: Ask; since: number }
   | { kind: 'answered'; ask: Ask; allowed: boolean }
-  | { kind: 'undo'; changes: Change[]; stage: 'offer' | 'confirm' | 'old'; preview: Change[]; undone: boolean }
+  | { kind: 'undo'; changes: Change[]; stage: 'offer' | 'confirm' | 'busy' | 'old'; preview: Change[]; undone: boolean }
   | { kind: 'note'; text: string; bad: boolean }
 
 export interface Busy {
-  what: 'loading' | 'reading' | 'thinking' | 'writing' | 'working' | 'waiting' | 'shortening'
+  what: 'loading' | 'reading' | 'thinking' | 'writing' | 'working' | 'waiting' | 'shortening' | 'background'
   since: number
 }
 
@@ -34,6 +34,7 @@ export type PageEvent =
   | { type: 'shortening' }
   | { type: 'undoList'; changes: Change[] }
   | { type: 'undoCancelled' }
+  | { type: 'undoing' }
   | { type: 'undone' }
   | { type: 'problem'; text: string }
 
@@ -69,7 +70,8 @@ export function reduce(state: ChatState, event: PageEvent, now: number): ChatSta
     case 'unsent':
       return { ...state, busy: null, entries: last?.kind === 'you' ? state.entries.slice(0, -1) : state.entries }
     case 'reading':
-      return { ...state, busy: busy('reading'), entries: closed() }
+      // Without a busy chat, the engine went on by itself: that is a new turn.
+      return { ...state, noUndo: state.busy && state.noUndo, busy: busy('reading'), entries: closed() }
     case 'thinking': {
       const open = last?.kind === 'thinking' && last.seconds === null
       const entry: Entry = open ? { ...last, text: last.text + event.delta } : { kind: 'thinking', text: event.delta, since: now, seconds: null }
@@ -105,12 +107,16 @@ export function reduce(state: ChatState, event: PageEvent, now: number): ChatSta
       return editUndo({ stage: 'confirm', preview: event.changes })
     case 'undoCancelled':
       return editUndo({ stage: 'offer' })
+    case 'undoing':
+      return editUndo({ stage: 'busy' })
     case 'undone': {
       const undo = state.entries.findLast(e => e.kind === 'undo')
       return editUndo({ stage: 'offer', undone: undo?.kind === 'undo' && !undo.undone })
     }
     case 'undoUnavailable':
       return { ...state, noUndo: event.reason }
+    case 'background':
+      return { ...state, busy: busy('background'), entries: closed() }
     case 'context':
       return { ...state, context: { used: event.used, limit: event.limit } }
     case 'speed':
@@ -150,14 +156,16 @@ export function answerKey(k: {
   boxEmpty: boolean
   /** How long the request has been visible, or null when there is none. */
   waitingMs: number | null
-}): 'allow' | 'deny' | null {
+  /** Part of the request has never been on screen. */
+  unseen: boolean
+}): 'allow' | 'deny' | 'more' | null {
   // Right after a request appears, a "y" is more likely the start of a word.
   if (k.waitingMs === null || k.waitingMs < 600 || k.repeat || k.modifier || k.typing || !k.boxEmpty) return null
-  return k.key === 'y' ? 'allow' : k.key === 'n' ? 'deny' : null
+  return k.key === 'y' ? (k.unseen ? 'more' : 'allow') : k.key === 'n' ? 'deny' : null
 }
 
 /** A problem in words, with the one thing worth offering next. */
-export function explain(p: Problem, model: string): { text: string; offer: 'retry' | 'other' | 'anyway' } {
+export function explain(p: Problem, model: string): { text: string; offer: 'retry' | 'other' | 'both' | 'anyway' } {
   switch (p.kind) {
     case 'noLmStudio':
       return { text: 'LM Studio is not installed, or was moved. The models run in it. Install it, open it once, then try again.', offer: 'retry' }
@@ -166,6 +174,6 @@ export function explain(p: Problem, model: string): { text: string; offer: 'retr
     case 'lowMemory':
       return { text: `Only ${p.info.freePercent}% of memory is free. Loading ${model} now could make the Mac very slow. Closing some apps first helps.`, offer: 'anyway' }
     case 'failed':
-      return { text: p.info || 'Something went wrong.', offer: 'retry' }
+      return { text: p.info || 'Something went wrong.', offer: 'both' }
   }
 }

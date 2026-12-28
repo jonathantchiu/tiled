@@ -1,4 +1,4 @@
-use crate::policy::{Permission, inside, is_secret, resolve, searched};
+use crate::policy::{Permission, changes_files, inside, is_secret, resolve, searched};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
@@ -25,6 +25,8 @@ pub struct Ask {
     pub patch: Option<String>,
     pub files: Vec<String>,
     pub can_allow_edits: bool,
+    /// Allowing it could change something, so the person must know when undo is not possible.
+    pub can_change: bool,
     pub warning: Option<String>,
 }
 
@@ -38,6 +40,7 @@ pub fn describe(dir: &Path, p: &Permission, input: Option<&Value>) -> Ask {
         patch: None,
         files: vec![],
         can_allow_edits: false,
+        can_change: changes_files(p),
         warning: None,
     };
     let leads_outside = |paths: &[String]| paths.iter().any(|f| inside(dir, f).is_none());
@@ -57,9 +60,14 @@ pub fn describe(dir: &Path, p: &Permission, input: Option<&Value>) -> Ask {
                     at_risk.push(file);
                 }
             }
-            if !at_risk.is_empty() {
-                ask.warning = Some(format!("This can overwrite or delete: {}", at_risk.join(", ")));
+            let mut warnings = vec![];
+            if text("command").is_none() {
+                warnings.push("The exact command is not known. These are its parts, without how they are joined.".to_string());
             }
+            if !at_risk.is_empty() {
+                warnings.push(format!("This can overwrite or delete: {}", at_risk.join(", ")));
+            }
+            ask.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
             if let Some(folder) = text("workdir") {
                 ask.detail.push(format!("in {folder}"));
             }
@@ -89,6 +97,7 @@ pub fn describe(dir: &Path, p: &Permission, input: Option<&Value>) -> Ask {
         "external_directory" => {
             ask.kind = Kind::Outside;
             ask.title = "Use a folder outside this one?".into();
+            ask.warning = Some("Undo does not cover anything outside this folder.".into());
         }
         "webfetch" | "websearch" => {
             ask.kind = Kind::Web;
@@ -134,6 +143,7 @@ fn describe_edit(dir: &Path, p: &Permission, ask: &mut Ask) {
     if !outside.is_empty() {
         ask.kind = Kind::Outside;
         ask.title = "Change a file outside this folder?".into();
+        ask.warning = Some("Undo does not cover anything outside this folder.".into());
         ask.detail = outside.iter().map(|f| resolve(dir, f).map_or(f.to_string(), |r| r.display().to_string())).collect();
     } else if ask.files.iter().any(|f| is_secret(dir, f)) {
         ask.kind = Kind::Secret;
@@ -351,6 +361,30 @@ mod tests {
         for safe in ["ls sample.txt", "wc -l < sample.txt", "echo x > new.txt", "echo x >> sample.txt", "rm gone.txt", "ls 2>&1", "echo 'rm sample.txt'"] {
             assert_eq!(warning(&dir, safe), None, "{safe}");
         }
+    }
+
+    #[test]
+    fn a_command_that_is_not_known_exactly_says_so() {
+        let (_t, dir) = folder();
+        let p = request("shell", &["cat a.txt", "rm -rf sub"], Value::Null);
+        for input in [None, Some(json!({ "code": "await tools.shell(x)" }))] {
+            let w = describe(&dir, &p, input.as_ref()).warning.unwrap();
+            assert!(w.contains("exact command is not known") && w.contains("sub"), "{w}");
+        }
+        assert_eq!(warning(&dir, "ls"), None);
+    }
+
+    #[test]
+    fn what_undo_covers_is_known_for_every_request() {
+        let (_t, dir) = folder();
+        let can = |action: &str| describe(&dir, &request(action, &["a.txt"], Value::Null), None).can_change;
+        assert!(edit(&dir, ".env", "modified").can_change);
+        assert!(["edit", "shell", "external_directory", "teleport"].into_iter().all(can));
+        assert!(!["read", "grep", "glob", "webfetch", "websearch"].into_iter().any(can));
+        let says = |a: Ask| a.warning.unwrap_or_default().contains("Undo does not cover");
+        assert!(says(edit(&dir, "link.txt", "modified")));
+        assert!(says(describe(&dir, &request("external_directory", &["/etc/*"], Value::Null), None)));
+        assert!(!says(edit(&dir, "a.txt", "modified")));
     }
 
     #[test]

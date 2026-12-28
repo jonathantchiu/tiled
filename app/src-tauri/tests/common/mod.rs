@@ -20,6 +20,9 @@ pub struct State {
     pub requests: Vec<(String, Value)>,
     pub replies: Vec<Reply>,
     pub refuse_prompts: bool,
+    /// Where the engine says the chat works. Set when it is created.
+    pub folder: Value,
+    pub jobs: Vec<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +98,13 @@ impl Fake {
         self.event("session.execution.succeeded", json!({}));
     }
 
+    pub fn job(&self, id: &str, command: &str, status: &str) {
+        let job = json!({ "kind": "shell", "id": id, "sessionID": SESSION, "status": status, "command": command });
+        let mut s = self.state.lock().unwrap();
+        s.jobs.retain(|j| j["id"] != id);
+        s.jobs.push(job);
+    }
+
     pub fn drop_events(&self) {
         let _ = self.out.send(Out::Drop);
     }
@@ -161,6 +171,10 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>, out: broadcast::
         answer = json!({ "data": state.lock().unwrap().pending });
     } else if method == "GET" && path.ends_with("/message") {
         answer = json!({ "data": state.lock().unwrap().messages });
+    } else if method == "GET" && path == "/api/experimental/job" {
+        answer = json!({ "data": state.lock().unwrap().jobs });
+    } else if method == "GET" && path == format!("/api/session/{SESSION}") {
+        answer = json!({ "data": { "id": SESSION, "location": { "directory": state.lock().unwrap().folder } } });
     } else if path.ends_with("/reply") {
         let id = path.split('/').rev().nth(1).unwrap();
         let newest = std::fs::read_dir(&store).into_iter().flatten().flatten().map(|e| e.path()).max();
@@ -174,8 +188,12 @@ async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>, out: broadcast::
         }
     } else {
         let mut s = state.lock().unwrap();
-        s.requests.push((path.to_string(), body));
+        s.requests.push((path.to_string(), body.clone()));
+        if let Some(id) = path.strip_prefix("/api/experimental/job/").and_then(|p| p.strip_suffix("/cancel")) {
+            s.jobs.retain(|j| j["id"] != id);
+        }
         if path == "/api/session" {
+            s.folder = body["location"]["directory"].clone();
             answer = json!({ "data": { "id": SESSION } });
         } else if path.ends_with("/prompt") && s.refuse_prompts {
             status = 500;

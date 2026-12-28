@@ -8,6 +8,8 @@ export interface Ask {
   patch: string | null
   files: string[]
   canAllowEdits: boolean
+  /** Allowing it could change something. */
+  canChange: boolean
   warning: string | null
 }
 export interface Change {
@@ -26,6 +28,7 @@ export type ChatEvent =
   | { type: 'toolDone'; id: string; ok: boolean; output: string }
   | { type: 'ask'; ask: Ask }
   | { type: 'answered'; id: string; allowed: boolean }
+  | { type: 'background'; commands: string[] }
   | { type: 'undoReady'; changes: Change[] }
   | { type: 'undoUnavailable'; reason: string }
   | { type: 'context'; used: number; limit: number }

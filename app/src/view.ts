@@ -322,6 +322,7 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello): void {
       },
       undo: async expected => {
         if (state.busy) return say('Wait until the reply is finished, or stop it.')
+        dispatch({ type: 'undoing' })
         try {
           await bridge.undo(expected)
           dispatch({ type: 'undone' })
@@ -387,6 +388,8 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello): void {
       const [row, area] = [e.querySelector('.answers')!.getBoundingClientRect(), log.getBoundingClientRect()]
       return row.top >= area.top && row.bottom <= area.bottom + 1
     }
+    /** The first part of a request that was never completely on screen. */
+    const hiddenPart = (e?: HTMLElement) => e?.querySelector<HTMLElement>('.exact:not([data-seen])')
     function key(e: KeyboardEvent) {
       const first = firstAsk()
       const active = document.activeElement
@@ -394,12 +397,19 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello): void {
       const answer = answerKey({
         key: e.key, repeat: e.repeat, modifier: e.metaKey || e.ctrlKey || e.altKey || e.isComposing, typing, boxEmpty: !box.value,
         waitingMs: first ? Date.now() - current.since : null,
+        unseen: !!hiddenPart(first?.element),
       })
       if (!answer || !first || root.querySelector('.pop')) return
       e.preventDefault()
       if (!inView(first.element)) {
         // Never answer something that is not on screen.
         first.element.scrollIntoView({ block: 'end' })
+        current.since = Date.now()
+        return
+      }
+      if (answer === 'more') {
+        const part = hiddenPart(first.element)!
+        part.scrollBy({ top: part.clientHeight * 0.85 })
         current.since = Date.now()
         return
       }
@@ -455,7 +465,7 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello): void {
     log.onscroll = showJump
     function tick() {
       const busy = state.busy
-      const words = { loading: `loading ${model.name}`, reading: 'reading', thinking: 'thinking', writing: 'writing', working: 'working', shortening: 'shortening', waiting: '' }
+      const words = { loading: `loading ${model.name}`, reading: 'reading', thinking: 'thinking', writing: 'writing', working: 'working', shortening: 'shortening', background: 'a command is still running', waiting: '' }
       const text = busy ? words[busy.what] : ''
       const line = busy && text ? `${text} · ${clock(Math.max(0, Math.round((Date.now() - busy.since) / 1000)))}` : ''
       // Open thinking already has a line of its own, which can be unfolded.

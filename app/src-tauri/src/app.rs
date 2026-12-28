@@ -13,7 +13,7 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicU8, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -30,6 +30,53 @@ struct Current {
     model: String,
 }
 
+/// The open chat. Every start and every leaving gets a new number, and only the newest one counts.
+struct Slot<T>(Mutex<(u64, Option<T>)>);
+
+impl<T> Default for Slot<T> {
+    fn default() -> Slot<T> {
+        Slot(Mutex::new((0, None)))
+    }
+}
+
+impl<T: Clone> Slot<T> {
+    fn number(&self) -> u64 {
+        self.0.lock().unwrap().0
+    }
+    fn get(&self) -> Option<T> {
+        self.0.lock().unwrap().1.clone()
+    }
+    /// Empties it. Returns the new number and what was there.
+    fn clear(&self) -> (u64, Option<T>) {
+        let mut slot = self.0.lock().unwrap();
+        slot.0 += 1;
+        (slot.0, slot.1.take())
+    }
+    /// Gives the value back when something newer has happened since `number`.
+    fn put(&self, number: u64, value: T) -> Result<(), T> {
+        let mut slot = self.0.lock().unwrap();
+        if slot.0 != number {
+            return Err(value);
+        }
+        slot.1 = Some(value);
+        Ok(())
+    }
+    fn change(&self, change: impl FnOnce(&mut T)) {
+        if let Some(value) = self.0.lock().unwrap().1.as_mut() {
+            change(value);
+        }
+    }
+}
+
+/// None when the person stopped or left before the work was done.
+async fn unless_stopped<T>(stops: &mut watch::Receiver<u64>, work: impl Future<Output = T>) -> Option<T> {
+    let done = tokio::select! {
+        done = work => done,
+        _ = stops.changed() => return None,
+    };
+    (!stops.has_changed().unwrap_or(true)).then_some(done)
+}
+
 const IDLE: u8 = 0;
 const REPLYING: u8 = 1;
 const SHORTENING: u8 = 2;
@@ -38,11 +85,9 @@ pub struct App {
     paths: Paths,
     models: Arc<Models>,
     engine: tokio::sync::Mutex<Option<Engine>>,
-    current: Mutex<Option<Current>>,
-    /// Grows with every new chat, so late events of an old one are dropped.
-    number: AtomicU64,
+    current: Slot<Current>,
     activity: AtomicU8,
-    /// Grows with every stop, to give up on a message that waits for its model.
+    /// Grows with every stop, to give up on a message or an answer that waits for its model.
     stops: watch::Sender<u64>,
 }
 
@@ -59,7 +104,6 @@ impl App {
             paths,
             engine: Default::default(),
             current: Default::default(),
-            number: Default::default(),
             activity: Default::default(),
             stops: watch::channel(0).0,
         }
@@ -76,15 +120,29 @@ impl App {
     }
 
     fn current(&self) -> Outcome<Current> {
-        self.current.lock().unwrap().clone().ok_or_else(|| failed("There is no open chat."))
+        self.current.get().ok_or_else(|| failed("There is no open chat."))
     }
 
-    fn leave(&self) {
-        self.number.fetch_add(1, SeqCst);
+    /// Loads a model. False when the person stopped or left first.
+    async fn load(&self, stops: &mut watch::Receiver<u64>, model: String, anyway: bool) -> Outcome<bool> {
+        let models = self.models.clone();
+        // Runs on its own: stopping only stops the waiting, and the model is ready for the next message.
+        let load = tauri::async_runtime::spawn(async move { models.load(&model, anyway).await });
+        match unless_stopped(stops, load).await {
+            Some(loaded) => loaded.map_err(failed)?.map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Ends the current chat. Returns the number for the next one.
+    fn leave(&self) -> u64 {
+        let (number, old) = self.current.clear();
         self.stops.send_modify(|n| *n += 1);
         self.activity.store(IDLE, SeqCst);
-        // Dropping a chat stops its reply.
-        self.current.lock().unwrap().take();
+        if let Some(old) = old {
+            old.chat.leave(); // an answer that waits for its model may still hold it
+        }
+        number
     }
 
     /// Stops the engine, unloads the model, and stops LM Studio's server if this app started it.
@@ -113,8 +171,7 @@ pub fn hello(app: State<App>, current: State<CurrentTheme>) -> Hello {
 
 #[tauri::command]
 pub async fn start(handle: AppHandle, app: State<'_, App>, start: Start) -> Outcome<Option<PathBuf>> {
-    app.leave();
-    let number = app.number.load(SeqCst);
+    let number = app.leave();
     let dir = match &start.dir {
         Some(dir) => {
             let dir = dir.canonicalize().map_err(|e| failed(format!("{}: {e}", dir.display())))?;
@@ -131,10 +188,12 @@ pub async fn start(handle: AppHandle, app: State<'_, App>, start: Start) -> Outc
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {
             let app = handle.state::<App>();
-            if app.number.load(SeqCst) != number {
+            if app.current.number() != number {
                 break;
             }
             match event {
+                // The engine can also go on by itself after a turn has ended.
+                ChatEvent::Reading => app.activity.store(REPLYING, SeqCst),
                 ChatEvent::Ended { .. } => app.activity.store(IDLE, SeqCst),
                 // A reply can also be shortened midway, and then goes on.
                 ChatEvent::Shortened => drop(app.activity.compare_exchange(SHORTENING, IDLE, SeqCst, SeqCst)),
@@ -143,23 +202,17 @@ pub async fn start(handle: AppHandle, app: State<'_, App>, start: Start) -> Outc
             let _ = handle.emit("chat", event);
         }
     });
-    *app.current.lock().unwrap() = Some(Current { chat: Arc::new(chat), model });
+    let current = Current { chat: Arc::new(chat), model };
+    app.current.put(number, current).map_err(|_| failed("Another chat was opened in the meantime."))?;
     Ok(dir)
 }
 
 /// Makes sure the chat's model is loaded, then sends. False when it was stopped first.
 #[tauri::command]
 pub async fn send(app: State<'_, App>, text: String, anyway: bool) -> Outcome<bool> {
-    let Current { chat, model } = app.current()?;
     let mut stops = app.stops.subscribe();
-    let models = app.models.clone();
-    // Runs on its own: stopping only stops the waiting, and the model is ready for the next message.
-    let load = tauri::async_runtime::spawn(async move { models.load(&model, anyway).await });
-    tokio::select! {
-        loaded = load => loaded.map_err(failed)??,
-        _ = stops.changed() => return Ok(false),
-    }
-    if stops.has_changed().unwrap_or(true) {
+    let Current { chat, model } = app.current()?;
+    if !app.load(&mut stops, model, anyway).await? {
         return Ok(false);
     }
     app.activity.store(REPLYING, SeqCst);
@@ -172,10 +225,11 @@ pub async fn send(app: State<'_, App>, text: String, anyway: bool) -> Outcome<bo
 
 #[tauri::command]
 pub async fn answer(app: State<'_, App>, id: String, answer: Answer) -> Outcome<()> {
+    let mut stops = app.stops.subscribe();
     let Current { chat, model } = app.current()?;
-    if answer != Answer::Deny(None) {
-        // The model unloads after 10 idle minutes, and an answer can take longer than that.
-        app.models.load(&model, true).await?;
+    // The model unloads after 10 idle minutes, and an answer can take longer than that.
+    if answer != Answer::Deny(None) && !app.load(&mut stops, model, true).await? {
+        return Err(failed("This request is no longer waiting."));
     }
     chat.answer(&id, answer).await.map_err(failed)
 }
@@ -189,9 +243,7 @@ pub async fn stop(app: State<'_, App>) -> Outcome<()> {
 #[tauri::command]
 pub async fn set_model(app: State<'_, App>, model: String, level: Level) -> Outcome<()> {
     app.current()?.chat.set_model(&model, level).await.map_err(failed)?;
-    if let Some(current) = app.current.lock().unwrap().as_mut() {
-        current.model = model;
-    }
+    app.current.change(|current| current.model = model);
     Ok(())
 }
 
@@ -270,4 +322,36 @@ pub fn close(handle: &AppHandle) {
     tauri::async_runtime::block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(20), app.close()).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_that_starts_late_does_not_replace_a_newer_one() {
+        let slot = Slot::default();
+        let first = slot.clear().0;
+        let second = slot.clear().0;
+        assert!(slot.put(second, "second").is_ok());
+        assert_eq!(slot.put(first, "first"), Err("first"));
+        assert_eq!(slot.get(), Some("second"));
+        assert_eq!(slot.clear().1, Some("second"));
+        assert_eq!(slot.get(), None);
+        assert_eq!(slot.put(second, "second"), Err("second"), "left while it was starting");
+    }
+
+    #[tokio::test]
+    async fn work_that_was_stopped_gives_no_result() {
+        let (stop, mut stops) = watch::channel(0);
+        assert_eq!(unless_stopped(&mut stops, async { 1 }).await, Some(1));
+        let slow = async {
+            stop.send_modify(|n| *n += 1);
+            2
+        };
+        assert_eq!(unless_stopped(&mut stops, slow).await, None);
+        stops.borrow_and_update();
+        stop.send_modify(|n| *n += 1);
+        assert_eq!(unless_stopped(&mut stops, std::future::pending::<u8>()).await, None);
+    }
 }

@@ -594,3 +594,111 @@ async fn the_model_stays_the_same_during_a_reply() {
     assert!(s.chat.set_model("qwen", Level::Low).await.is_err());
     assert!(s.fake.requests("/model").is_empty());
 }
+
+#[tokio::test]
+async fn a_turn_goes_on_while_its_command_runs_in_the_background() {
+    let mut s = setup().await;
+    s.chat.send("build").await.unwrap();
+    s.fake.ask("p1", "shell", &["make"], Value::Null, false);
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    s.fake.job("j1", "make", "running");
+    s.fake.finish();
+    s.until("background", |e| matches!(e, E::Background { commands } if commands == &["make"])).await;
+    assert!(s.chat.send("next").await.is_err());
+    let quiet = s.nothing_for(Duration::from_millis(2500)).await;
+    assert!(quiet.is_empty(), "{quiet:#?}");
+    assert_eq!(s.copies(), 1);
+
+    // The command changes a file, then the engine goes on by itself.
+    fs::write(s.dir.join("a.txt"), "blue").unwrap();
+    s.fake.state.lock().unwrap().jobs.clear();
+    s.fake.event("session.execution.started", json!({}));
+    s.fake.event("session.step.started", json!({ "assistantMessageID": "m2" }));
+    s.fake.ask("p2", "shell", &["touch b"], Value::Null, false);
+    s.asked("p2").await;
+    s.chat.answer("p2", Answer::Allow).await.unwrap();
+    s.fake.finish();
+    let (seen, outcome, _) = s.ended().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(seen.iter().any(|e| matches!(e, E::UndoReady { changes } if changes[0].path == "a.txt")), "{seen:#?}");
+}
+
+#[tokio::test]
+async fn a_turn_ends_when_its_background_command_is_gone() {
+    let mut s = setup().await;
+    s.chat.send("build").await.unwrap();
+    s.fake.job("j1", "make", "running");
+    s.fake.finish();
+    s.until("background", |e| matches!(e, E::Background { .. })).await;
+    s.fake.state.lock().unwrap().jobs.clear();
+    assert_eq!(s.ended().await.1, Outcome::Done);
+}
+
+#[tokio::test]
+async fn stopping_ends_background_commands() {
+    let mut s = setup().await;
+    s.chat.send("build").await.unwrap();
+    s.fake.job("j1", "make", "running");
+    s.fake.finish();
+    s.until("background", |e| matches!(e, E::Background { .. })).await;
+    s.chat.stop().await.unwrap();
+    assert_eq!(s.ended().await.1, Outcome::Stopped);
+    assert_eq!(s.fake.requests("/j1/cancel").len(), 1);
+
+    // The engine must not go on by itself afterwards.
+    let before = s.fake.requests("/interrupt").len();
+    s.fake.event("session.execution.started", json!({}));
+    let seen = s.nothing_for(Duration::from_millis(500)).await;
+    assert!(seen.is_empty(), "{seen:#?}");
+    assert_eq!(s.fake.requests("/interrupt").len(), before + 1);
+}
+
+#[tokio::test]
+async fn an_engine_that_goes_on_by_itself_is_a_new_turn() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.finish();
+    s.ended().await;
+    s.fake.event("session.execution.started", json!({}));
+    s.until("a new turn", |e| matches!(e, E::Reading)).await;
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::Allow).await.unwrap();
+    assert_eq!(s.copies(), 1);
+    s.chat.stop().await.unwrap();
+    assert_eq!(s.ended().await.1, Outcome::Stopped);
+}
+
+#[tokio::test]
+async fn a_chat_that_was_moved_allows_nothing() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.fake.state.lock().unwrap().folder = json!("/somewhere/else");
+    assert!(s.chat.answer("p1", Answer::Allow).await.unwrap_err().contains("another folder"));
+    let (_, outcome, error) = s.ended().await;
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(error.unwrap().contains("another folder"));
+
+    s.chat.send("again").await.unwrap();
+    s.fake.ask("p2", "read", &["a.txt"], Value::Null, false);
+    assert_eq!(s.ended().await.1, Outcome::Failed);
+    assert!(s.fake.replies().iter().all(|r| r.body["decision"] != "once"), "{:?}", s.fake.replies());
+}
+
+#[tokio::test]
+async fn nothing_is_allowed_after_leaving() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.job("j1", "make", "running");
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.leave();
+    assert!(s.chat.answer("p1", Answer::Allow).await.is_err());
+    sleep(Duration::from_millis(300)).await;
+    assert!(s.fake.replies().is_empty());
+    assert_eq!(s.fake.requests("/interrupt").len(), 1);
+    assert_eq!(s.fake.requests("/j1/cancel").len(), 1);
+}
