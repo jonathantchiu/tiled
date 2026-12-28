@@ -405,6 +405,56 @@ fn shortening_keeps_the_gist() {
     });
 }
 
+#[test]
+#[ignore]
+fn the_model_remembers_after_a_restart() {
+    let dir = folder("restart", &[("a.txt", "red\n")]);
+    let w = world();
+    // An engine of its own, so that the other tests keep theirs.
+    let data = w.base.join("restart-data");
+    let program = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries/opencode-aarch64-apple-darwin");
+    let paths = Paths { data: data.clone(), engine: program, home: std::env::home_dir().unwrap() };
+    w.runtime.block_on(async {
+        let engine = Engine::start(&paths).await.unwrap();
+        let (tx, events) = unbounded_channel();
+        let start = Start { title: "remember".into(), dir: Some(dir.clone()), model: model(), level: Level::Low };
+        let mut live = Live { chat: Chat::start(Api::of(&engine), start, Shared::new(&data), tx).await.unwrap(), events };
+        let t = live.turn("The code word is heliotrope. Now replace the word red with blue in a.txt.", allow).await;
+        let session = live.chat.session().to_string();
+        assert!(t.undo > 0, "not exercised");
+        live.chat.leave();
+        engine.stop().await;
+
+        let engine = Engine::start(&paths).await.unwrap();
+        let (tx, events) = unbounded_channel();
+        let (chat, opened) = Chat::open(Api::of(&engine), &session, Shared::new(&data), tx).await.unwrap();
+        println!("  {:?}", opened.past);
+        let mut live = Live { chat, events };
+        let t = live.turn("What is the code word? Answer with the word only.", deny).await;
+        assert!(t.text.to_lowercase().contains("heliotrope"), "{}", t.text);
+        // The change from before can be undone, and the next change needs a yes again.
+        live.chat.undo(live.chat.undo_list().await.unwrap()).await.unwrap();
+        assert_eq!(read(&dir, "a.txt"), "red");
+        let t = live.turn("Replace the word red with green in a.txt.", deny).await;
+        assert!(t.asked.iter().any(|a| a.kind == Kind::Edit), "not exercised");
+        assert_eq!(read(&dir, "a.txt"), "red");
+        engine.stop().await;
+    });
+}
+
+#[test]
+#[ignore]
+fn two_chats_answer_at_the_same_time() {
+    world().runtime.block_on(async {
+        let (mut a, mut b) = (Live::start(None).await, Live::start(None).await);
+        let count = |from: &str| format!("Count from {from} in steps of one, ten numbers, one per line. Nothing else.");
+        let (prompt_a, prompt_b) = (count("101"), count("501"));
+        let (a, b) = tokio::join!(a.turn(&prompt_a, deny), b.turn(&prompt_b, deny));
+        assert!(a.text.contains("107") && !a.text.contains("507"), "{}", a.text);
+        assert!(b.text.contains("507") && !b.text.contains("107"), "{}", b.text);
+    });
+}
+
 /// Named to run last.
 #[test]
 #[ignore]

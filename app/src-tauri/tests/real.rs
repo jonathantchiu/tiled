@@ -97,10 +97,7 @@ async fn answer(mut socket: TcpStream, script: Arc<Mutex<Script>>) {
 impl Drop for World {
     /// A failing test must not leave its engine running.
     fn drop(&mut self) {
-        let file = app_lib::engine::running_file(&self.base.join("data"));
-        if let Some(running) = fs::read(file).ok().and_then(|b| serde_json::from_slice::<app_lib::engine::Running>(&b).ok()) {
-            let _ = Command::new("/bin/kill").args(["--", &format!("-{}", running.engine.pid)]).status();
-        }
+        self.end_engine("-TERM");
     }
 }
 
@@ -172,14 +169,20 @@ impl World {
         self.chat.send("go").await.unwrap();
         self.follow(reply).await
     }
+    fn end_engine(&self, signal: &str) {
+        let file = app_lib::engine::running_file(&self.paths.data);
+        if let Some(running) = fs::read(file).ok().and_then(|b| serde_json::from_slice::<app_lib::engine::Running>(&b).ok()) {
+            let _ = Command::new("/bin/kill").args([signal, "--", &format!("-{}", running.engine.pid)]).status();
+        }
+    }
     /// Starts a new engine and opens the chat again, as after a restart of the app.
     async fn restart(&mut self, kill: bool) -> Opened {
         if kill {
-            let running: app_lib::engine::Running = serde_json::from_slice(&fs::read(app_lib::engine::running_file(&self.paths.data)).unwrap()).unwrap();
-            assert!(Command::new("/bin/kill").args(["-9", "--", &format!("-{}", running.engine.pid)]).status().unwrap().success());
+            self.end_engine("-KILL");
         } else {
             self.chat.leave();
             sleep(Duration::from_millis(500)).await;
+            self.end_engine("-TERM");
         }
         let session = self.chat.session().to_string();
         self.engine = Engine::start(&self.paths).await.unwrap();
