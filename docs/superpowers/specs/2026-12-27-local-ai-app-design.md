@@ -27,7 +27,6 @@ It is also the first piece of a larger goal: giving the whole Mac one matching l
 - Cloud models.
 - Image input, connectors, a built-in browser, scheduled tasks.
 - Helper agents that the model starts by itself.
-- Undo for file changes. The mockup's "Undo is available" text will be removed.
 - Sharing the app with other people. It is built for this Mac only.
 
 ## What would make it a failure
@@ -150,14 +149,21 @@ OpenCode allows edits and commands by default. The app replaces that with these 
 
 - OpenCode follows shortcuts out of the folder and searches hidden files. The app therefore sets reads and searches to "ask" and checks the real location itself before answering, as in `engine-test/src/policy.ts`.
 - **A project's own OpenCode settings are ignored.** Without this, a downloaded project could switch approvals off or run its own code. The app sets `OPENCODE_CONFIG_PROJECT_DISABLE=1`, and a test with a hostile project must keep passing.
-- Denying a request also ends the model's turn. The chat says so and waits for the next message.
+- Denying a request ends the model's turn. Denying with a short reason lets it continue another way.
 - The approval box shows the exact command or change. `y` allows and `n` denies, but only when that chat is active and its message box is empty.
 - **(proposed)** Edits also offer "allow edits in this chat". It ends when the app closes and never covers commands or files outside the folder.
 - Choosing the whole home folder shows a warning, because everything in it would then count as inside the session's folder.
 - Requests wait until answered. They never time out into a yes.
 - OpenCode's hosted free models are turned off, and only the local LM Studio models are configured.
 
-**Known limit:** approvals are the protection. There is no sandbox. An approved command runs with the user's full access and can reach files outside the folder. These models have had refusals removed, so they are less likely to stop at a harmful instruction hidden in a file or web page. Read commands before allowing them.
+### Undo
+
+- Before the first approved change in a turn, the app copies the session's folder. On Mac disks this is nearly instant and takes almost no space.
+- After the turn, the chat lists what changed and offers undo. Undo first shows which files will change back.
+- Undo restores changed and deleted files. New files move to an "undone" folder instead of being deleted. Undo can itself be undone.
+- It covers only the session's folder. If the folder is too large or its disk does not support instant copies, the approval box says that undo is not available.
+
+**Known limit:** approvals are the protection, and undo is the backup. There is no sandbox. An approved command runs with the user's full access and can reach files outside the folder. These models have had refusals removed, so they are less likely to stop at a harmful instruction hidden in a file or web page. Read commands before allowing them.
 
 ## Skills
 
