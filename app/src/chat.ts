@@ -1,0 +1,423 @@
+import type { Bridge } from './bridge.ts'
+import { button, el } from './dom.ts'
+import { draw, type Actions } from './entries.ts'
+import { closeMenus, menu, modelPicker, type Choice } from './menus.ts'
+import { modelOf, MUSE, QWEN } from './models.ts'
+import { answerKey, empty, explain, problemOf, reduce, reopened, type ChatState, type Entry, type PageEvent } from './state.ts'
+import { clock } from './text.ts'
+import type { Opened } from './types.ts'
+
+/** What a chat needs from the page around it. */
+export interface Frame {
+  bridge: Bridge
+  say(text: string): void
+  short(dir: string): string
+  /** The title of another chat. */
+  title(session: string): string | undefined
+  /** Something changed that also shows outside the chat. */
+  changed(): void
+  /** A message went out. */
+  sent(session: string): void
+  /** The chat got a new folder. */
+  moved(session: string, dir: string): void
+}
+export interface About extends Choice {
+  title: string
+  dir: string | null
+}
+export interface Pane {
+  element: HTMLElement
+  /** null until the engine has made the session. */
+  session(): string | null
+  state(): ChatState
+  dispatch(event: PageEvent): void
+  /** Call when the pane is on the page, and before it leaves. */
+  shown(): void
+  hidden(): void
+  key(e: KeyboardEvent): void
+  tick(): void
+  /** The session of a new chat exists now. */
+  begin(session: string, dir: string | null): void
+  deliver(text: string): Promise<void>
+  /** Shows a saved chat, as soon as `open` has it. */
+  load(session: string): Promise<void>
+}
+
+const WAIT = 'Wait until the reply is finished, or stop it.'
+
+export function chatPane(about: About, frame: Frame): Pane {
+  const { bridge, say } = frame
+  let { model, level, title, dir } = about
+  let session: string | null = null
+  let state = empty(dir)
+  let opening = false
+  let blocked: Opened['blocked'] = null
+  let visible = false
+  /** Where the log was scrolled to when the pane was left. null is the end. */
+  let place: number | null = null
+  /** The person stopped a new chat before its session existed. */
+  let stopping = false
+  const drawn: { entry: Entry; element: HTMLElement }[] = []
+  /** The first waiting request, and since when it has been the first one in view. */
+  let current = { id: '', since: 0 }
+
+  const words = (e: unknown) => explain(problemOf(e), model.name, frame.title)
+
+  const log = el('div', 'log')
+  log.tabIndex = -1
+  const status = el('div', 'status')
+  const jump = button('jump', '', () => (log.scrollTop = log.scrollHeight))
+  const trouble = el('div', 'ask trouble')
+  trouble.setAttribute('role', 'alert')
+  trouble.hidden = true
+
+  /* ---- message box ---- */
+  const box = el('textarea')
+  box.rows = 1
+  box.setAttribute('aria-label', 'Message')
+  const mark = el('span', 'mark', '>')
+  const stop = button('stop', '', () => void halt())
+  stop.setAttribute('aria-label', 'Stop')
+  stop.title = 'Stop'
+  const form = el('form', '', mark, stop, box)
+  const grow = () => {
+    if (!visible) return
+    box.style.height = 'auto'
+    box.style.height = Math.min(box.scrollHeight, 200) + 'px'
+  }
+  const setBox = (text: string) => {
+    box.value = text
+    grow()
+  }
+  box.oninput = grow
+  box.onkeydown = e => {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return
+    e.preventDefault()
+    send(false)
+  }
+  form.onsubmit = e => e.preventDefault()
+  function send(anyway: boolean) {
+    const text = box.value
+    if (!text.trim()) return
+    if (opening) return say('This chat is still opening.')
+    if (blocked) return say('Choose the folder of this chat first.')
+    if (!session) return say('This chat could not be opened.')
+    if (state.busy) return say(WAIT)
+    setBox('')
+    dispatch({ type: 'sent', text })
+    log.scrollTop = log.scrollHeight
+    void deliver(text, anyway)
+  }
+
+  /* ---- header and footer ---- */
+  const name = el('b')
+  const where = el('span')
+  const header = el('header', '', name, where)
+  header.setAttribute('data-tauri-drag-region', '')
+
+  const ring = el('span', 'ring')
+  const used = el('span')
+  const context = button('pick r', ring, showContext)
+  context.append(used)
+  context.setAttribute('aria-expanded', 'false')
+  context.hidden = true
+  context.setAttribute('aria-label', 'How full this chat is')
+  const foot = el('div', 'foot')
+  const picker = modelPicker(foot, () => ({ model, level }), c => void change(c))
+  foot.append(picker.element, context)
+  const element = el('main', 'tile chat', header, log, jump, trouble, form, foot)
+
+  function label() {
+    name.textContent = name.title = title
+    where.textContent = dir ? frame.short(dir) : 'just chat'
+    element.setAttribute('aria-label', title)
+    picker.show()
+  }
+  label()
+
+  /** True when the chat now uses this model. */
+  async function change(to: Choice): Promise<boolean> {
+    if (state.busy) return say(WAIT), false
+    if (!session || opening) return say('This chat is not open yet.'), false
+    try {
+      await bridge.setModel(session, to.model.id, to.level)
+    } catch (e) {
+      return say(words(e).text), false
+    }
+    ;({ model, level } = to)
+    picker.show()
+    return true
+  }
+
+  const k = (n: number) => (n < 1024 ? String(n) : Math.round(n / 1024) + 'k')
+  function showContext() {
+    const c = state.context
+    if (!c) return
+    const line = (a: string, b: string) => el('div', 'ln', a, el('span', 'c-dim', b))
+    const fill = el('i')
+    fill.style.width = Math.min(100, (c.used / c.limit) * 100) + '%'
+    const shorten = button('it', 'shorten chat', async () => {
+      closeMenus()
+      if (state.busy) return say(WAIT)
+      if (!session || blocked) return
+      dispatch({ type: 'shortening' })
+      await bridge.shorten(session).catch(e => dispatch({ type: 'ended', outcome: 'failed', error: words(e).text }))
+    })
+    shorten.append(el('span', '', 'summarize older messages to free space'))
+    menu(foot, context, 'rt', line('chat is', Math.round((c.used / c.limit) * 100) + '% full'), el('div', 'meter', fill), line('used', k(c.used)), line('free', k(Math.max(0, c.limit - c.used))), shorten)
+  }
+
+  const does: Actions = {
+    model: () => model.short,
+    noUndo: () => state.noUndo,
+    openLink: url => void bridge.openLink(url).catch(() => say('That link could not be opened.')),
+    answer: async (id, answer) => {
+      try {
+        await bridge.answer(session!, id, answer)
+        if (visible && document.activeElement === document.body) box.focus({ preventScroll: true })
+        return null
+      } catch (e) {
+        return words(e).text
+      }
+    },
+    askUndo: async () => {
+      if (state.busy) return say(WAIT)
+      try {
+        dispatch({ type: 'undoList', changes: await bridge.undoList(session!) })
+      } catch (e) {
+        dispatch({ type: 'problem', text: words(e).text })
+      }
+    },
+    undo: async expected => {
+      if (state.busy) return say(WAIT)
+      // The page redraws a moment later, so a double click arrives here twice.
+      if (state.entries.findLast(e => e.kind === 'undo')?.stage !== 'confirm') return
+      dispatch({ type: 'undoing' })
+      try {
+        await bridge.undo(session!, expected)
+        dispatch({ type: 'undone' })
+      } catch (e) {
+        dispatch({ type: 'undoCancelled' })
+        dispatch({ type: 'problem', text: words(e).text })
+      }
+    },
+    keep: () => dispatch({ type: 'undoCancelled' }),
+  }
+
+  /* ---- sending ---- */
+  function showTrouble(text: string, ...buttons: (HTMLElement | false)[]) {
+    trouble.replaceChildren(el('b', '', text), el('div', 'row', ...buttons))
+    trouble.hidden = false
+  }
+  function askFolder() {
+    const what = blocked === 'moved' ? 'The engine moved this chat to another folder.' : `The folder ${dir ? frame.short(dir) : ''} was moved or deleted.`
+    showTrouble(`${what} You can still read this chat.`, button('', 'choose its new folder', async () => {
+      const picked = await bridge.pickFolder().catch(() => null)
+      if (!picked || !session) return
+      try {
+        dir = await bridge.relocate(session, picked)
+      } catch (e) {
+        return say(words(e).text)
+      }
+      blocked = null
+      trouble.hidden = true
+      dispatch({ type: 'relocated', dir })
+      label()
+      frame.moved(session, dir)
+      if (visible) box.focus({ preventScroll: true })
+    }))
+  }
+
+  async function deliver(text: string, anyway = false) {
+    trouble.hidden = true
+    const back = () => {
+      dispatch({ type: 'unsent' })
+      setBox(box.value.trim() ? `${text}\n${box.value}` : text)
+    }
+    try {
+      if (stopping || !(await bridge.send(session!, text, anyway))) back()
+      else frame.sent(session!)
+    } catch (e) {
+      back()
+      const problem = problemOf(e)
+      if (problem.kind === 'noFolder') {
+        blocked = 'missing'
+        return askFolder()
+      }
+      const { text: why, offer } = words(problem)
+      const use = (other: Choice['model']) => button('', `use ${other.short}${offer === 'share' ? ' here' : ''}`, async () => {
+        if (await change({ model: other, level })) send(false)
+      })
+      showTrouble(why,
+        offer === 'anyway' && button('', 'load anyway', () => send(true)),
+        problem.kind === 'otherModel' && use(modelOf(problem.info.model)),
+        offer !== 'other' && button('', 'try again', () => send(false)),
+        offer !== 'retry' && offer !== 'share' && use(model === MUSE ? QWEN : MUSE))
+    } finally {
+      stopping = false
+    }
+  }
+  async function halt() {
+    if (!session) return void (stopping = true)
+    stop.disabled = true
+    await bridge.stop(session).catch(e => say(words(e).text))
+    stop.disabled = false
+  }
+
+  /* ---- keys ---- */
+  const firstAsk = () => drawn.find(d => d.entry.kind === 'ask')
+  /** Whether the answer buttons of a request can be seen right now. */
+  const inView = (e: HTMLElement) => {
+    const [row, area] = [e.querySelector('.answers')!.getBoundingClientRect(), log.getBoundingClientRect()]
+    return row.top >= area.top && row.bottom <= area.bottom + 1
+  }
+  /** The first part of a request that was never completely on screen. */
+  const hiddenPart = (e?: HTMLElement) => e?.querySelector<HTMLElement>('.exact:not([data-seen])')
+  function key(e: KeyboardEvent) {
+    const first = firstAsk()
+    const active = document.activeElement
+    const typing = active !== box && (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)
+    const answer = answerKey({
+      key: e.key, repeat: e.repeat, modifier: e.metaKey || e.ctrlKey || e.altKey || e.isComposing, typing, boxEmpty: !box.value,
+      waitingMs: first ? Date.now() - current.since : null,
+      unseen: !!hiddenPart(first?.element),
+    })
+    if (!answer || !first || document.querySelector('.pop')) return
+    e.preventDefault()
+    if (!inView(first.element)) {
+      // Never answer something that is not on screen.
+      first.element.scrollIntoView({ block: 'end' })
+      current.since = Date.now()
+      return
+    }
+    if (answer === 'more') {
+      const part = hiddenPart(first.element)!
+      part.scrollBy({ top: part.clientHeight * 0.85 })
+      current.since = Date.now()
+      return
+    }
+    first.element.querySelector<HTMLButtonElement>(answer === 'allow' ? '.y' : '.n')?.click()
+  }
+
+  /* ---- drawing ---- */
+  function show() {
+    const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60
+    status.remove()
+    state.entries.forEach((entry, i) => {
+      const old = drawn[i]
+      if (old?.entry === entry) return
+      const element = draw(entry, does)
+      const was = old?.element.querySelector('details') ?? old?.element
+      const is = element.querySelector('details') ?? element
+      if (was instanceof HTMLDetailsElement && is instanceof HTMLDetailsElement) is.open = was.open
+      if (old) old.element.replaceWith(element)
+      else log.append(element)
+      drawn[i] = { entry, element }
+    })
+    drawn.splice(state.entries.length).forEach(d => d.element.remove())
+    log.append(status)
+
+    const first = firstAsk()
+    const id = first?.entry.kind === 'ask' ? first.entry.ask.id : ''
+    if (id !== current.id) current = { id, since: Date.now() }
+    drawn.forEach(d => d.element.classList.toggle('first', d === first))
+
+    const busy = state.busy
+    element.classList.toggle('hot', !!first)
+    log.classList.toggle('working', !!busy)
+    stop.hidden = !busy
+    mark.hidden = !!busy
+    box.placeholder = first ? 'press y or n, or use the buttons' : busy ? 'write the next message' : 'ask'
+    const c = state.context
+    context.hidden = !c
+    if (c) {
+      used.textContent = `${k(c.used)} / ${k(c.limit)}`
+      ring.style.background = `conic-gradient(var(--ok) ${(c.used / c.limit) * 100}%, var(--line) 0)`
+    }
+    tick()
+    if (atEnd) log.scrollTop = log.scrollHeight
+    showJump()
+  }
+  function showJump() {
+    const first = firstAsk()
+    const hidden = first && !inView(first.element)
+    const far = log.scrollHeight - log.scrollTop - log.clientHeight > 200
+    jump.hidden = !hidden && !(far && state.busy)
+    jump.textContent = hidden ? 'needs your answer ↓' : 'newest ↓'
+  }
+  log.onscroll = showJump
+  function tick() {
+    const busy = state.busy
+    const names = { loading: `loading ${model.name}`, reading: 'reading', thinking: 'thinking', writing: 'writing', working: 'working', shortening: 'shortening', background: 'a command is still running', waiting: '' }
+    const text = busy ? names[busy.what] : ''
+    const line = opening ? 'opening' : busy && text ? `${text} · ${clock(Math.max(0, Math.round((Date.now() - busy.since) / 1000)))}` : ''
+    // Open thinking already has a line of its own, which can be unfolded.
+    const last = drawn.at(-1)
+    const open = last?.entry.kind === 'thinking' && last.entry.seconds === null ? last.element.querySelector('summary') : null
+    if (open && line) open.textContent = line
+    status.textContent = line
+    status.hidden = !line || !!open
+  }
+  let planned = false
+  function dispatch(event: PageEvent) {
+    state = reduce(state, event, Date.now())
+    frame.changed()
+    if (planned || !visible) return
+    planned = true
+    // A hidden window gets no animation frames, but the page must stay current.
+    const run = () => {
+      if (!planned) return
+      planned = false
+      if (visible) show()
+    }
+    requestAnimationFrame(run)
+    setTimeout(run, 100)
+  }
+
+  async function load(id: string) {
+    opening = true
+    trouble.hidden = true
+    if (visible) show()
+    try {
+      const o = await bridge.open(id)
+      session = id
+      ;[state, dir, title, model, level, blocked] = [reopened(o), o.dir, o.title, modelOf(o.model), o.level, o.blocked]
+      place = null
+      label()
+      if (blocked) askFolder()
+    } catch (e) {
+      showTrouble(words(e).text, button('', 'try again', () => void load(id)))
+    }
+    opening = false
+    frame.changed()
+    if (visible) {
+      show()
+      if (session) log.scrollTop = log.scrollHeight
+    }
+  }
+
+  return {
+    element, dispatch, key, tick, deliver, load,
+    session: () => session,
+    state: () => state,
+    begin(id, real) {
+      ;[session, dir] = [id, real]
+      state = { ...state, dir }
+      label()
+    },
+    shown() {
+      visible = true
+      show()
+      log.scrollTop = place ?? log.scrollHeight
+      showJump()
+      grow()
+      // A key that was meant for the chat before must not answer a request here.
+      current.since = Date.now()
+      box.focus({ preventScroll: true })
+    },
+    hidden() {
+      place = log.scrollHeight - log.scrollTop - log.clientHeight < 60 ? null : log.scrollTop
+      visible = false
+    },
+  }
+}

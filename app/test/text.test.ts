@@ -34,11 +34,11 @@ test('durations are short', () => {
 })
 
 test('a long list of changes never hides a changed file', () => {
-  const added = (path: string) => ({ path, kind: 'added' as const })
+  const added = (path: string) => ({ path, kind: 'added' as const, later: false })
   const packages = Array.from({ length: 80 }, (_, i) => added(`node_modules/p${i}/index.js`))
-  const mine = { path: 'src/app.ts', kind: 'changed' as const }
-  const git = ['.git/index', '.git/HEAD', 'sub/.git/HEAD'].map(path => ({ path, kind: 'changed' as const }))
-  const rows = changeRows([...git, ...packages, added('src/new.ts'), added('top.txt'), mine, { path: 'z.txt', kind: 'deleted' }])
+  const mine = { path: 'src/app.ts', kind: 'changed' as const, later: false }
+  const git = ['.git/index', '.git/HEAD', 'sub/.git/HEAD'].map(path => ({ path, kind: 'changed' as const, later: false }))
+  const rows = changeRows([...git, ...packages, added('src/new.ts'), added('top.txt'), mine, { path: 'z.txt', kind: 'deleted', later: false }])
   assert.deepEqual(rows, [
     { kind: 'changed', text: 'src/app.ts' },
     { kind: 'deleted', text: 'z.txt' },
@@ -47,7 +47,7 @@ test('a long list of changes never hides a changed file', () => {
     { kind: 'added', text: 'src/new.ts' },
     { kind: 'added', text: 'top.txt' },
   ])
-  const many = Array.from({ length: 200 }, (_, i) => ({ path: `f${i}`, kind: 'changed' as const }))
+  const many = Array.from({ length: 200 }, (_, i) => ({ path: `f${i}`, kind: 'changed' as const, later: false }))
   assert.equal(changeRows(many).length, 200)
   assert.equal(changeRows([git[0]!])[0]!.text, '.git (1 file git uses to track changes)')
 })

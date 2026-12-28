@@ -44,11 +44,12 @@ export function changeRows(changes: Change[]): { kind: Change['kind']; text: str
   const top = (c: Change) => (c.path.includes('/') ? c.path.slice(0, c.path.indexOf('/')) : '')
   const added = new Map<string, Change[]>()
   for (const c of rest) if (c.kind === 'added') added.set(top(c), [...(added.get(top(c)) ?? []), c])
-  const one = (c: Change) => ({ kind: c.kind, text: c.path })
+  const later = (changes: Change[]) => (changes.some(c => c.later) ? ', changed again since' : '')
+  const one = (c: Change) => ({ kind: c.kind, text: c.path + later([c]) })
   return [
     ...rest.filter(c => c.kind !== 'added').map(one),
-    ...(git ? [{ kind: 'changed' as const, text: `.git (${git} file${git === 1 ? '' : 's'} git uses to track changes)` }] : []),
-    ...[...added].flatMap(([folder, files]) => (folder && files.length > 10 ? [{ kind: 'added' as const, text: `${folder} (${files.length} files)` }] : files.map(one))),
+    ...(git ? [{ kind: 'changed' as const, text: `.git (${git} file${git === 1 ? '' : 's'} git uses to track changes)${later(changes.filter(inGit))}` }] : []),
+    ...[...added].flatMap(([folder, files]) => (folder && files.length > 10 ? [{ kind: 'added' as const, text: `${folder} (${files.length} files)${later(files)}` }] : files.map(one))),
   ]
 }
 

@@ -86,13 +86,13 @@ test('the end says why, unless all went well', () => {
 })
 
 test('only the newest undo can be used', () => {
-  const changes = [{ path: 'a.txt', kind: 'changed' as const }]
+  const changes = [{ path: 'a.txt', kind: 'changed' as const, later: false }]
   let s = run(
     { type: 'sent', text: '1' }, { type: 'undoReady', changes }, { type: 'ended', outcome: 'done', error: null },
     { type: 'sent', text: '2' }, { type: 'undoReady', changes }, { type: 'ended', outcome: 'done', error: null },
   )
   assert.deepEqual(s.entries.filter(e => e.kind === 'undo').map(e => e.stage), ['old', 'offer'])
-  const now = [...changes, { path: 'mine.txt', kind: 'added' as const }]
+  const now = [...changes, { path: 'mine.txt', kind: 'added' as const, later: false }]
   s = reduce(s, { type: 'undoList', changes: now }, 1)
   const last = () => s.entries.findLast(e => e.kind === 'undo')!
   assert.deepEqual([last().stage, last().preview], ['confirm', now])
@@ -162,7 +162,7 @@ test('a step cut off by the end of a turn stops looking busy', () => {
 })
 
 test('an undo cannot be started twice', () => {
-  const changes = [{ path: 'a.txt', kind: 'changed' as const }]
+  const changes = [{ path: 'a.txt', kind: 'changed' as const, later: false }]
   let s = run({ type: 'sent', text: '1' }, { type: 'undoReady', changes }, { type: 'ended', outcome: 'done', error: null }, { type: 'undoList', changes })
   s = reduce(s, { type: 'undoing' }, 1)
   assert.equal(find(s, 'undo').stage, 'busy')
@@ -180,4 +180,10 @@ test('a command in the background keeps the turn open', () => {
 test('a turn the engine starts by itself can be stopped', () => {
   const s = run({ type: 'sent', text: 'hi' }, { type: 'undoUnavailable', reason: 'big' }, { type: 'ended', outcome: 'done', error: null }, { type: 'reading' })
   assert.equal(s.busy?.what, 'reading')
+})
+
+test('another chat with another model is named', () => {
+  const p = { kind: 'otherModel', info: { session: 's', model: 'qwen4-35b-a3b-uncensored-heretic-v3' } } as const
+  assert.deepEqual(explain(p, 'muse 1.5', () => 'fix login bug'), { text: '“fix login bug” is working with qwen4. Only one model fits in memory.', offer: 'share' })
+  assert.match(explain(p, 'muse 1.5').text, /^Another chat is working/)
 })

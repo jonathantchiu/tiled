@@ -26,19 +26,43 @@ body {
 .chip span:empty { display: none }
 .c-link { color: var(--link) } .c-dim { color: var(--dim) }
 .tile { background: var(--pane); border: 2px solid var(--line); border-radius: var(--rad); overflow: hidden; min-width: 0 }
+.app { flex: 1; min-height: 0; display: flex }
 .chat { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative }
 .chat.hot { border-color: var(--hot) }
 /* Text keeps a readable width, centered in a wide window. */
 .log, .chat > form, .chat > .foot, .chat > .trouble { padding-inline: max(20px, calc((100% - 820px) / 2)) }
 
+/* sidebar */
+.nav { flex: none; display: flex; flex-direction: column; padding: 11px 9px }
+.new { flex: none; display: flex; align-items: center; gap: 9px; padding: 6px 12px; border-radius: calc(var(--rad) * .7); background: var(--sel) }
+.new:hover { background: var(--line) }
+.plus { color: var(--hot); font-size: 20px; line-height: 1 }
+.sessions { flex: 1; min-height: 0; overflow-y: auto; margin-top: 8px; scrollbar-width: none }
+.sessions > p { padding: 6px 12px; overflow-wrap: anywhere }
+.fold, .sessions .row { display: flex; flex-wrap: nowrap; gap: 0; align-items: center; height: 32px; border-radius: calc(var(--rad) * .5) }
+.fold { margin-top: 6px; color: var(--dim) }
+.sessions .nm { flex: 1; min-width: 0; height: 32px; line-height: 32px; padding: 0 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: none; border-radius: inherit; color: var(--dim) }
+.fold .nm { display: flex; align-items: center; gap: 9px } .fold .nm span { overflow: hidden; text-overflow: ellipsis }
+.fold.shut .tri { transform: rotate(-90deg) }
+.fold .add { flex: none; padding: 3px 11px; font-size: 18px; line-height: 1; border-radius: inherit } .fold .add:hover { color: var(--hot) }
+.sessions .row { position: relative }
+.sessions .row .nm { padding-left: 29px }
+.sessions .nm:hover, .sessions .row.on .nm { background: none; color: var(--text) }
+.sessions .row.on { background: var(--sel) }
+.sessions .row.on::before { content: ''; position: absolute; left: 13px; top: 9px; width: 4px; height: 14px; border-radius: 2px; background: var(--hot) }
+.sessions :focus-visible { outline-offset: -3px }
+.st { flex: none; width: 9px; height: 9px; margin: 0 14px 0 4px; border-radius: 50% } .fold .st { margin-right: 4px }
+.st.ask { background: var(--hot); padding: 0; border: 0 } .st.busy { background: var(--ok); animation: blink 1.2s steps(2) infinite }
+.gut { flex: none; width: var(--gap); position: relative; cursor: col-resize; touch-action: none; border-radius: 4px }
+.gut::before { content: ''; position: absolute; inset: 0 -5px; z-index: 2 }
+.gut::after { content: ''; position: absolute; left: 50%; top: 50%; width: 4px; height: 52px; margin: -26px 0 0 -2px; border-radius: 2px; background: var(--line) }
+.gut:hover::after { background: var(--hot) }
+
 /* header */
-.chat header { display: flex; align-items: center; gap: 10px; flex: none; padding: 9px 9px 7px 20px; color: var(--dim); font-size: 14px; white-space: nowrap }
+.chat header { display: flex; align-items: center; gap: 10px; flex: none; padding: 11px 20px 9px; color: var(--dim); font-size: 14px; white-space: nowrap }
 .chat header b { flex: none; max-width: 55%; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis }
 .chat header > span { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis }
 .chat header b, .chat header > span { pointer-events: none }
-.new { flex: none; display: flex; align-items: center; gap: 8px; padding: 4px 12px; border-radius: calc(var(--rad) * .6); background: var(--sel); color: var(--text) }
-.new:hover { background: var(--line) }
-.plus { color: var(--hot); font-size: 19px; line-height: 1 }
 
 /* messages */
 .log { flex: 1; min-height: 0; overflow-y: auto; padding-block: 8px 16px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; overflow-wrap: anywhere; outline: 0 }
@@ -118,7 +142,6 @@ textarea::placeholder, .path::placeholder { color: var(--dim); opacity: 1 }
 .pop { position: absolute; bottom: calc(100% + 2px); z-index: 6; width: 290px; padding: 8px; font-size: 14px; background: var(--pane); color: var(--text); border: 2px solid var(--line); border-radius: var(--rad); box-shadow: 0 10px 24px rgba(0, 0, 0, .3) }
 .foot > .pop.l { left: max(8px, calc((100% - 820px) / 2 - 12px)) } .foot > .pop.rt { right: max(8px, calc((100% - 820px) / 2 - 12px)) }
 .box .foot > .pop.l { left: 6px }
-.pop.top { bottom: auto; top: 48px; right: 9px }
 .pop hr { border: 0; height: 2px; margin: 6px 10px; background: var(--line) }
 .it { display: block; width: 100%; padding: 6px 10px; border-radius: calc(var(--rad) * .5) }
 .it:hover, .it.on { background: var(--sel) }
@@ -134,6 +157,7 @@ textarea::placeholder, .path::placeholder { color: var(--dim); opacity: 1 }
 .start h3 { font-size: 23px; font-weight: 500; line-height: 1.3; margin-bottom: 14px }
 .fr { display: flex; align-items: baseline; gap: 12px; width: 100%; padding: 7px 14px; border: 2px solid transparent; border-radius: calc(var(--rad) * .7); white-space: nowrap }
 .fr span { color: var(--dim); overflow: hidden; text-overflow: ellipsis }
+.fr em { margin-left: auto; font-style: normal; font-size: 14px; color: var(--dim) }
 .fr:hover { background: var(--sel) } .fr[aria-checked=true] { border-color: var(--hot); background: var(--sel) }
 .more { display: flex; color: var(--dim) } .more .fr { width: auto } .more .fr:hover { color: var(--text) }
 .path { width: 100%; padding: 7px 14px; border: 2px solid var(--line); border-radius: calc(var(--rad) * .7) }

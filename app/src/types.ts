@@ -15,6 +15,8 @@ export interface Ask {
 export interface Change {
   path: string
   kind: 'changed' | 'deleted' | 'added'
+  /** Changed again after the reply that this list belongs to. */
+  later: boolean
 }
 export type Outcome = 'done' | 'stopped' | 'denied' | 'failed'
 export type Answer = { kind: 'allow' } | { kind: 'allowEdits' } | { kind: 'deny'; reason: string | null }
@@ -36,6 +38,39 @@ export type ChatEvent =
   | { type: 'shortened' }
   | { type: 'ended'; outcome: Outcome; error: string | null }
 
+/** A saved chat in the sidebar. Without a folder it is "just chat". */
+export interface Session {
+  id: string
+  title: string
+  dir: string | null
+  /** When the last message was sent, in milliseconds. */
+  used: number
+}
+/** One thing that happened in a saved chat. Matches Past in history.rs. */
+export type Past =
+  | { type: 'you'; text: string }
+  | { type: 'thinking'; text: string; seconds: number }
+  | { type: 'text'; message: string; text: string }
+  | { type: 'tool'; id: string; name: string; input: Record<string, unknown>; ok: boolean; output: string }
+  | { type: 'undo'; changes: Change[]; undone: boolean }
+  | { type: 'shortened' }
+  | { type: 'stopped' }
+  | { type: 'denied' }
+  | { type: 'failed'; error: string }
+  | { type: 'cutOff' }
+/** A reopened chat. Matches Opened in chat.rs. */
+export interface Opened {
+  dir: string | null
+  model: string
+  level: Level
+  title: string
+  past: Past[]
+  context: number | null
+  limit: number
+  /** Its folder must be chosen again before it can go on. */
+  blocked: 'missing' | 'moved' | null
+}
+
 export interface Memory {
   freePercent: number
   swapUsedMb: number
@@ -45,4 +80,6 @@ export type Problem =
   | { kind: 'noLmStudio' }
   | { kind: 'notDownloaded'; info: string }
   | { kind: 'lowMemory'; info: Memory }
+  | { kind: 'otherModel'; info: { session: string; model: string } }
+  | { kind: 'noFolder' }
   | { kind: 'failed'; info: string }

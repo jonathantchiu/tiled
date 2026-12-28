@@ -1,4 +1,5 @@
-import type { Ask, Change, ChatEvent, Problem } from './types.ts'
+import { modelOf } from './models.ts'
+import type { Ask, Change, ChatEvent, Opened, Past, Problem } from './types.ts'
 
 export type Entry =
   | { kind: 'you'; text: string }
@@ -37,6 +38,7 @@ export type PageEvent =
   | { type: 'undoing' }
   | { type: 'undone' }
   | { type: 'problem'; text: string }
+  | { type: 'relocated'; dir: string }
 
 export const empty = (dir: string | null = null): ChatState => ({ dir, entries: [], busy: null, context: null, speed: null, noUndo: null })
 
@@ -52,6 +54,43 @@ function label(name: string, input: Record<string, unknown>, dir: string | null)
   if (name === 'webfetch') return 'open ' + text('url')
   return path ? `${name} ${path}` : name
 }
+
+const note = (text: string, bad = false): Entry => ({ kind: 'note', text, bad })
+const SHORTENED = note('Older messages were shortened to a summary.')
+const STOPPED = note('Stopped.')
+const DENIED = note('Denied. Send a message to continue.')
+
+/** What a reopened chat shows. */
+export function fromPast(past: Past[], dir: string | null): Entry[] {
+  return past.map((p): Entry => {
+    switch (p.type) {
+      case 'you':
+        return { kind: 'you', text: p.text }
+      case 'thinking':
+        return { kind: 'thinking', text: p.text, since: 0, seconds: p.seconds }
+      case 'text':
+        return { kind: 'text', message: p.message, text: p.text }
+      case 'tool':
+        return { kind: 'tool', id: p.id, label: label(p.name, p.input, dir), output: p.output, ok: p.ok }
+      case 'undo':
+        return { kind: 'undo', changes: p.changes, stage: 'offer', preview: [], undone: p.undone }
+      case 'shortened':
+        return SHORTENED
+      case 'stopped':
+        return STOPPED
+      case 'denied':
+        return DENIED
+      case 'failed':
+        return note(p.error, true)
+      case 'cutOff':
+        return note('This reply was cut off, because the app or its engine ended.', true)
+    }
+  })
+}
+
+export const reopened = (o: Opened): ChatState => ({
+  ...empty(o.dir), entries: fromPast(o.past, o.dir), context: o.context === null ? null : { used: o.context, limit: o.limit },
+})
 
 export function reduce(state: ChatState, event: PageEvent, now: number): ChatState {
   const busy = (what: Busy['what']): Busy => (state.busy?.what === what && what !== 'reading' ? state.busy : { what, since: now })
@@ -126,22 +165,20 @@ export function reduce(state: ChatState, event: PageEvent, now: number): ChatSta
     case 'shortened':
       return {
         ...state, busy: state.busy?.what === 'shortening' ? null : state.busy,
-        entries: [...closed(), { kind: 'note', text: 'Older messages were shortened to a summary.', bad: false }],
+        entries: [...closed(), SHORTENED],
       }
+    case 'relocated':
+      // The copy for undo belongs to the old place.
+      return { ...state, dir: event.dir, entries: state.entries.map(e => (e.kind === 'undo' ? { ...e, stage: 'old' } : e)) }
     case 'problem':
-      return { ...state, entries: [...state.entries, { kind: 'note', text: event.text, bad: true }] }
+      return { ...state, entries: [...state.entries, note(event.text, true)] }
     case 'ended': {
       const entries = closed().map((e): Entry => {
         if (e.kind === 'ask') return { kind: 'answered', ask: e.ask, allowed: false }
         return e.kind === 'tool' && e.ok === null ? { ...e, ok: false } : e
       })
-      const note = {
-        done: null,
-        stopped: 'Stopped.',
-        denied: 'Denied. Send a message to continue.',
-        failed: event.error ?? 'Something went wrong.',
-      }[event.outcome]
-      return { ...state, busy: null, entries: note ? [...entries, { kind: 'note', text: note, bad: event.outcome === 'failed' }] : entries }
+      const last = { done: null, stopped: STOPPED, denied: DENIED, failed: note(event.error ?? 'Something went wrong.', true) }[event.outcome]
+      return { ...state, busy: null, entries: last ? [...entries, last] : entries }
     }
   }
 }
@@ -164,8 +201,11 @@ export function answerKey(k: {
   return k.key === 'y' ? (k.unseen ? 'more' : 'allow') : k.key === 'n' ? 'deny' : null
 }
 
-/** A problem in words, with the one thing worth offering next. */
-export function explain(p: Problem, model: string): { text: string; offer: 'retry' | 'other' | 'both' | 'anyway' } {
+export const problemOf = (e: unknown): Problem =>
+  e && typeof e === 'object' && 'kind' in e ? (e as Problem) : { kind: 'failed', info: e instanceof Error ? e.message : String(e) }
+
+/** A problem in words, with the one thing worth offering next. `title` names another chat. */
+export function explain(p: Problem, model: string, title: (session: string) => string | undefined = () => undefined): { text: string; offer: 'retry' | 'other' | 'both' | 'anyway' | 'share' | 'folder' } {
   switch (p.kind) {
     case 'noLmStudio':
       return { text: 'LM Studio is not installed, or was moved. The models run in it. Install it, open it once, then try again.', offer: 'retry' }
@@ -173,6 +213,12 @@ export function explain(p: Problem, model: string): { text: string; offer: 'retr
       return { text: `${model} is not downloaded. Get it in LM Studio, or use the other model.`, offer: 'other' }
     case 'lowMemory':
       return { text: `Only ${p.info.freePercent}% of memory is free. Loading ${model} now could make the Mac very slow. Closing some apps first helps.`, offer: 'anyway' }
+    case 'otherModel': {
+      const name = title(p.info.session)
+      return { text: `${name ? `“${name}”` : 'Another chat'} is working with ${modelOf(p.info.model).short}. Only one model fits in memory.`, offer: 'share' }
+    }
+    case 'noFolder':
+      return { text: 'The folder of this chat was moved or deleted. You can still read this chat.', offer: 'folder' }
     case 'failed':
       return { text: p.info || 'Something went wrong.', offer: 'both' }
   }

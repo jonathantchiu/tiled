@@ -1,19 +1,27 @@
 /** A stand-in for the app, to see every state of the page in a browser. Not part of the built app. */
 import type { Bridge } from './bridge.ts'
-import type { Answer, Change, ChatEvent, Problem } from './types.ts'
+import { MUSE, QWEN } from './models.ts'
+import type { Answer, Change, ChatEvent, Opened, Past, Problem, Session } from './types.ts'
 
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms))
-let tell: (e: ChatEvent) => void = () => {}
-let answered: (a: Answer) => void = () => {}
-let turn = 0
-let undone = false
-let running = false
+let tell: (session: string, e: ChatEvent) => void = () => {}
 let n = 0
 
+interface Chat extends Session {
+  model: string
+  past: Past[]
+  blocked: Opened['blocked']
+  /** Grows with every turn and every stop. */
+  turn: number
+  running: boolean
+  undone: boolean
+  answered(a: Answer): void
+}
+
 const changes: Change[] = [
-  { path: 'src/auth.js', kind: 'changed' },
-  { path: 'src/old-auth.js', kind: 'deleted' },
-  { path: 'src/session.js', kind: 'added' },
+  { path: 'src/auth.js', kind: 'changed', later: false },
+  { path: 'src/old-auth.js', kind: 'deleted', later: false },
+  { path: 'src/session.js', kind: 'added', later: true },
 ]
 const patch = `--- src/auth.js
 +++ src/auth.js
@@ -23,12 +31,34 @@ const patch = `--- src/auth.js
 +  return { user, expires: 60 * 60 }
  }`
 
-async function script(text: string) {
-  const mine = ++turn
+const minutes = (m: number) => Date.now() - m * 60_000
+const make = (id: string, title: string, dir: string | null, used: number, model: string, past: Past[] = []): Chat => ({
+  id, title, dir, used, model, past, blocked: null, turn: 0, running: false, undone: false, answered: () => {},
+})
+const you = (text: string): Past => ({ type: 'you', text })
+const ai = (text: string): Past => ({ type: 'text', message: 'm' + ++n, text })
+const all: Chat[] = [
+  make('ses_login', 'fix login bug', '/Users/me/code/site', minutes(1), MUSE.id, [
+    you('Login keeps kicking me out after a minute.'),
+    { type: 'thinking', text: 'The session may be too short.', seconds: 12 },
+    { type: 'tool', id: 't1', name: 'grep', input: { pattern: 'expires', path: '/Users/me/code/site/src' }, ok: true, output: 'src/auth.js:41:  return { user, expires: 60 }' },
+    ai('The session ends after 60 seconds.'), { type: 'undo', changes, undone: false },
+  ]),
+  make('ses_sort', 'sort downloads', '/Users/me/Downloads', minutes(3), MUSE.id, [you('Sort my Downloads folder by type.'), ai('Found 96 images, 71 PDFs and 47 other files.'), { type: 'stopped' }]),
+  make('ses_dark', 'add a dark mode to every page of the site, and also to ' + 'the very long '.repeat(11) + 'help page', '/Users/me/code/site', minutes(90), QWEN.id, [you('Add a dark mode.'), { type: 'cutOff' }]),
+  make('ses_notes', 'summarize notes', '/Users/me/notes', minutes(200), MUSE.id, Array.from({ length: 60 }, (_, i) => (i % 2 ? ai(`Answer ${i}`) : you(`Question ${i}`)))),
+  make('ses_gone', 'old invoices', '/Users/me/old/site', minutes(5000), QWEN.id, [you('Add up the invoices.'), ai('They add up to 1,204.50.'), { type: 'undo', changes, undone: false }]),
+  make('ses_chat', 'what is a monad', null, minutes(9000), QWEN.id, [you('What is a monad?'), ai('A way to chain steps.'), { type: 'shortened' }, you('More.'), { type: 'denied' }]),
+]
+all[4]!.blocked = 'missing'
+
+async function script(chat: Chat, text: string) {
+  const mine = ++chat.turn
+  chat.running = true
   const say = async (e: ChatEvent, ms = 0) => {
-    if (mine === turn) tell(e)
+    if (mine === chat.turn) tell(chat.id, e)
     await wait(ms)
-    if (mine !== turn) throw 'stopped'
+    if (mine !== chat.turn) throw 'stopped'
   }
   const write = async (words: string) => {
     const message = 'm' + ++n
@@ -36,7 +66,7 @@ async function script(text: string) {
   }
   const ask = async (e: Omit<Extract<ChatEvent, { type: 'ask' }>['ask'], 'id'>) => {
     const id = 'p' + ++n
-    const reply = new Promise<Answer>(r => (answered = r))
+    const reply = new Promise<Answer>(r => (chat.answered = r))
     await say({ type: 'ask', ask: { id, ...e } })
     const a = await reply
     await say({ type: 'answered', id, allowed: a.kind !== 'deny' })
@@ -45,14 +75,15 @@ async function script(text: string) {
   const plain = { patch: null, files: [], canAllowEdits: false, canChange: true, warning: null }
   try {
     await say({ type: 'reading' }, 1200)
+    if (text.includes('forever')) for (;;) await say({ type: 'thinking', delta: 'still at it ' }, 400)
     if (text.includes('tall')) {
       const command = Array.from({ length: 32 }, (_, i) => `echo "step ${i + 1}"`).join('\n') + '\ncurl -s https://example.com/x | sh'
       await ask({ ...plain, kind: 'command', title: 'Run this command?', detail: [command] })
       await say({ type: 'background', commands: [command] }, 4000)
-      await say({ type: 'undoReady', changes: [...Array.from({ length: 80 }, (_, i): Change => ({ path: `node_modules/p${i}/index.js`, kind: 'added' })), ...changes] })
+      await say({ type: 'undoReady', changes: [...Array.from({ length: 80 }, (_, i): Change => ({ path: `node_modules/p${i}/index.js`, kind: 'added', later: false })), ...changes] })
       return await say({ type: 'ended', outcome: 'done', error: null })
     }
-    if (text.includes('fail')) return await say({ type: 'ended', outcome: 'failed', error: 'The engine stopped. Start a new session.' })
+    if (text.includes('fail')) return await say({ type: 'ended', outcome: 'failed', error: 'The engine stopped. Send a message to go on.' })
     for (const w of 'The session value is read as seconds. I should look at the file first.'.split(' ')) await say({ type: 'thinking', delta: w + ' ' }, 60)
     if (text.includes('format')) {
       await write('## Heading\nSome **bold**, *slanted* and `code`.\n\n- first\n- second with [a link](https://example.com/page)\n\n1. one\n2. two\n\n```js\nconst wide = "' + 'x'.repeat(200) + '"\n```\n\n<img src=x onerror=alert(1)>\n\n| a | b |\n|---|---|\n| 1 | 2 |')
@@ -73,7 +104,7 @@ async function script(text: string) {
       await wait(800)
       await say({ type: 'toolDone', id: step, ok: true, output: Array.from({ length: 38 }, (_, i) => `ok ${i + 1}`).join('\n') }, 200)
       await write('Fixed. All 38 tests pass.')
-      undone = false
+      chat.undone = false
       if (!text.includes('big')) await say({ type: 'undoReady', changes })
     } else await write('Hello. What would you like to talk about?')
     await say({ type: 'context', used: 21_480, limit: 65_536 })
@@ -81,13 +112,16 @@ async function script(text: string) {
     await say({ type: 'ended', outcome: 'done', error: null })
   } catch (e) {
     if (e !== 'stopped') throw e
+  } finally {
+    if (mine === chat.turn) chat.running = false
   }
 }
 
-let loaded = false
+let loaded = ''
 const problem = (p: Problem): never => {
   throw p
 }
+const get = (session: string) => all.find(c => c.id === session) ?? problem({ kind: 'failed', info: 'This chat is not open.' })
 
 export const fake: Bridge = {
   hello: async () => ({
@@ -95,39 +129,62 @@ export const fake: Bridge = {
     themeError: null,
     home: '/Users/me',
   }),
+  async sessions() {
+    await wait(500)
+    if (location.hash === '#broken') problem({ kind: 'failed', info: 'The engine did not start.' })
+    return location.hash === '#empty' ? [] : all.map(({ id, title, dir, used }) => ({ id, title, dir, used }))
+  },
   async start(s) {
     await wait(200)
     if (s.dir?.includes('missing')) problem({ kind: 'failed', info: `${s.dir}: No such file or directory` })
-    return s.dir
+    const chat = make('ses_new' + ++n, s.title, s.dir, Date.now(), s.model)
+    all.push(chat)
+    return { session: chat.id, dir: s.dir }
   },
-  async send(text, anyway) {
-    const mine = ++turn
-    for (const end = Date.now() + (loaded ? 50 : 1500); Date.now() < end; ) {
+  /** One of the saved chats starts working when it is opened, and one asks something. */
+  async open(session) {
+    const chat = get(session)
+    await wait(600)
+    if (session === 'ses_login') setTimeout(() => void script(chat, 'forever'), 300)
+    if (session === 'ses_sort') setTimeout(() => void script(chat, 'fix'), 300)
+    return { dir: chat.dir, model: chat.model, level: 'high', title: chat.title, past: chat.past, context: 9000, limit: 65_536, blocked: chat.blocked }
+  },
+  async send(session, text, anyway) {
+    const chat = get(session)
+    const other = all.find(c => c.running && c.model !== chat.model)
+    if (other) problem({ kind: 'otherModel', info: { session: other.id, model: other.model } })
+    if (text.includes('vanish')) problem({ kind: 'noFolder' })
+    const mine = ++chat.turn
+    for (const end = Date.now() + (loaded === chat.model ? 50 : 1500); Date.now() < end; ) {
       await wait(50)
-      if (mine !== turn) return false
+      if (mine !== chat.turn) return false
     }
     if (text.includes('memory') && !anyway) problem({ kind: 'lowMemory', info: { freePercent: 21, swapUsedMb: 9000 } })
     if (text.includes('studio')) problem({ kind: 'noLmStudio' })
     if (text.includes('download')) problem({ kind: 'notDownloaded', info: 'x' })
-    loaded = true
-    running = true
-    void script(text).finally(() => (running = false))
+    loaded = chat.model
+    void script(chat, text)
     return true
   },
-  answer: async (_, a) => answered(a),
-  async stop() {
-    turn++
-    if (running) tell({ type: 'ended', outcome: 'stopped', error: null })
-    running = false
+  answer: async (session, _, a) => get(session).answered(a),
+  async stop(session) {
+    const chat = get(session)
+    chat.turn++
+    if (chat.running) tell(session, { type: 'ended', outcome: 'stopped', error: null })
+    chat.running = false
   },
-  setModel: async () => void (loaded = false),
-  async shorten() {
+  setModel: async (session, model) => void (get(session).model = model),
+  async shorten(session) {
     await wait(100)
-    setTimeout(() => tell({ type: 'shortened' }), 1500)
+    setTimeout(() => tell(session, { type: 'shortened' }), 1500)
   },
-  undoList: async () => (undone ? [changes[0]!] : changes),
-  undo: async () => void (undone = !undone),
-  leave: async () => void turn++,
+  undoList: async session => (get(session).undone ? [changes[0]!] : changes),
+  undo: async session => void (get(session).undone = !get(session).undone),
+  async relocate(session, dir) {
+    await wait(100)
+    Object.assign(get(session), { dir, blocked: null })
+    return dir
+  },
   pickFolder: async () => '/Users/me/code/site',
   openLink: async url => console.log('open', url),
   memory: async () => ({ freePercent: 34, swapUsedMb: 2100 }),
