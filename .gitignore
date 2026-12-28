@@ -4,3 +4,7 @@ engine-test/home/
 engine-test/tmp/
 engine-test/work/
 .DS_Store
+app/dist/
+app/src-tauri/target/
+app/src-tauri/gen/
+app/src-tauri/resources/
