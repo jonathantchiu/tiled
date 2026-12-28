@@ -4,22 +4,73 @@
   "model": "lmstudio/muse-glimmer-1.5-30b-uncensored#high",
   "providers": {
     "lmstudio": {
-      "settings": { "baseURL": "http://127.0.0.1:1234/v1" },
+      "settings": {
+        "baseURL": "http://127.0.0.1:1234/v1"
+      },
       "models": {
         "muse-glimmer-1.5-30b-uncensored": {
-          "limit": { "context": 65536, "output": 8192 },
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          },
           "variants": [
-            { "id": "low", "settings": { "reasoningEffort": "low" } },
-            { "id": "high", "settings": { "reasoningEffort": "high" } }
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            }
+          ]
+        },
+        "qwen4-35b-a3b-uncensored-heretic-v3": {
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          },
+          "variants": [
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            }
           ]
         }
       }
     }
   },
   "permissions": [
-    { "action": "*", "resource": "*", "effect": "ask" },
-    { "action": "skill", "resource": "*", "effect": "allow" },
-    { "action": "subagent", "resource": "*", "effect": "deny" },
-    { "action": "question", "resource": "*", "effect": "deny" }
+    {
+      "action": "*",
+      "resource": "*",
+      "effect": "ask"
+    },
+    {
+      "action": "skill",
+      "resource": "*",
+      "effect": "allow"
+    },
+    {
+      "action": "subagent",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "question",
+      "resource": "*",
+      "effect": "deny"
+    }
   ]
 }

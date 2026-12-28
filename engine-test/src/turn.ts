@@ -44,9 +44,9 @@ export async function runTurn(api: Api, sessionID: string, text: string, decide:
         }
       } else if (type === 'permission.asked') await answer(data)
       else if (type === 'session.execution.succeeded') return void (turn.outcome = 'done')
-      else if (type === 'session.execution.failed') {
+      else if (type === 'session.execution.failed' || type === 'session.execution.interrupted') {
         turn.outcome = 'failed'
-        turn.error = data.error?.message
+        turn.error = data.error?.message ?? 'interrupted' // refusing a request also interrupts the turn
         return
       }
     }

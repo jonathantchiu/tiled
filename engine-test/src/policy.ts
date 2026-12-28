@@ -2,7 +2,8 @@ import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import type { Permission } from './api.ts'
 
-const isEnv = (path: string) => /(^\.env(\.|$))|(\.env$)/.test(basename(path)) && basename(path) !== '.env.example'
+// Any spelling: Mac disks usually treat .ENV and .env as the same file.
+const isEnv = (path: string) => /\.env/i.test(basename(path)) && basename(path) !== '.env.example'
 
 /** True when `path` really is inside `dir` after following shortcuts, and is not a .env file. */
 function safePath(dir: string, path: string): boolean {

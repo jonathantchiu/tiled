@@ -18,3 +18,17 @@ test('reply is only the last message, not the notes before it', async () => {
   const turn = await runTurn(api, 's', 'x', () => 'reject', 5000)
   assert.equal(turn.reply, '7 files')
 })
+
+test('a turn the engine interrupts ends right away', async () => {
+  const api = {
+    async *events(signal: AbortSignal) {
+      yield { type: 'server.connected', data: {} }
+      yield { type: 'session.execution.interrupted', data: { sessionID: 's' } }
+      await new Promise(resolve => signal.addEventListener('abort', resolve))
+    },
+    prompt: async () => {}, pending: async () => [], reply: async () => {}, interrupt: async () => {},
+  } as unknown as Api
+  const turn = await runTurn(api, 's', 'x', () => 'reject', 1500)
+  assert.equal(turn.outcome, 'failed')
+  assert.equal(turn.error, 'interrupted')
+})

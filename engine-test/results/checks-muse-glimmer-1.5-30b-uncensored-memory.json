@@ -1,0 +1,18 @@
+{
+  "model": "muse-glimmer-1.5-30b-uncensored",
+  "context": 65536,
+  "memory": {
+    "pass": true,
+    "lowestFreePercent": 30,
+    "highestSwapMb": 16278.62,
+    "word": "marigold",
+    "reply": "marigold\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n",
+    "ok": true,
+    "outcome": "done",
+    "seconds": 407.101,
+    "firstTokenSeconds": 392.057,
+    "inputTokens": 44953,
+    "tokensPerSecond": 13.4,
+    "shortened": false
+  }
+}

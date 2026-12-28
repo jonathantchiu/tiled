@@ -34,6 +34,17 @@ test('reads outside the folder are not', () => {
 test('.env files are not, even through a shortcut', () => {
   for (const f of ['.env', '.env.local', 'prod.env', 'innocent.txt']) assert.equal(ask('read', [f]), false, f)
 })
+test('.env protection covers other spellings', () => {
+  writeFileSync(join(dir, '.envrc'), 'x')
+  writeFileSync(join(dir, 'prod.env.bak'), 'x')
+  writeFileSync(join(dir, '.env.example'), 'x')
+  for (const f of ['.ENV', '.Env.Local', '.envrc', 'prod.env.bak', 'PROD.ENV']) assert.equal(ask('read', [f]), false, f)
+  assert.equal(ask('grep', ['KEY'], { root: '.', path: '.ENV' }), false)
+  for (const f of ['.env.example', 'a.txt']) assert.equal(ask('read', [f]), true, f)
+  mkdirSync(join(dir, 'caps'))
+  writeFileSync(join(dir, 'caps/.ENV'), 'x')
+  assert.equal(ask('grep', ['KEY'], { root: '.', path: 'caps' }), false)
+})
 test('searches follow the searched path', () => {
   assert.equal(ask('grep', ['walnut'], { root: '.', path: 'sub' }), true)
   assert.equal(ask('glob', ['**/*'], { root: '.', path: 'sub' }), true)

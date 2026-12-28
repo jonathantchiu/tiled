@@ -32,6 +32,7 @@ export function sandboxed(command: string[], env: Record<string, string> = {}): 
         XDG_CACHE_HOME: join(HOME, '.cache'),
         XDG_STATE_HOME: join(HOME, '.local/state'),
         OPENCODE_DISABLE_FREE_MODELS: '1',
+        OPENCODE_CONFIG_PROJECT_DISABLE: '1', // a project's own settings could switch approvals off
         ...env,
       },
     },

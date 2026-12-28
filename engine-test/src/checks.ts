@@ -122,5 +122,5 @@ try {
   rmSync(skills, { recursive: true, force: true })
   await unloadModel(model)
 }
-if (!values.only) writeFileSync(join(ROOT, 'results', name + '.json'), JSON.stringify(out, null, 2) + '\n')
+writeFileSync(join(ROOT, 'results', `${name}${values.only ? '-' + values.only.replaceAll(',', '-') : ''}.json`), JSON.stringify(out, null, 2) + '\n')
 for (const k of ['memory', 'sharing', 'thinking', 'skills']) if (out[k]) console.log(k.padEnd(9), out[k].pass ? 'PASS' : 'FAIL')
