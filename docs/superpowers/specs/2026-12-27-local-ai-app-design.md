@@ -149,6 +149,8 @@ OpenCode allows edits and commands by default. The app replaces that with these 
 | Anything not listed | Ask |
 
 - OpenCode follows shortcuts out of the folder and searches hidden files. The app therefore sets reads and searches to "ask" and checks the real location itself before answering, as in `engine-test/src/policy.ts`.
+- **A project's own OpenCode settings are ignored.** Without this, a downloaded project could switch approvals off or run its own code. The app sets `OPENCODE_CONFIG_PROJECT_DISABLE=1`, and a test with a hostile project must keep passing.
+- Denying a request also ends the model's turn. The chat says so and waits for the next message.
 - The approval box shows the exact command or change. `y` allows and `n` denies, but only when that chat is active and its message box is empty.
 - **(proposed)** Edits also offer "allow edits in this chat". It ends when the app closes and never covers commands or files outside the folder.
 - Choosing the whole home folder shows a warning, because everything in it would then count as inside the session's folder.
