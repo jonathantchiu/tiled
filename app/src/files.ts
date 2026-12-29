@@ -72,6 +72,12 @@ export function filesPane(bridge: Bridge, say: (text: string) => void, hide: HTM
     // Only folders that can be seen: a folder inside a closed one waits until that opens.
     const seen = rows(tree.known, tree.open).filter(r => r.open).map(r => r.path)
     await Promise.all(['', ...seen].map(path => read(root, path)))
+    // The shown file may have changed too. It is only drawn again then, so that it keeps its place.
+    const path = tree.shown
+    const old = view.querySelector('pre')
+    if (!path || !old) return
+    const fresh = await content(root, path).catch(() => null)
+    if (root === dir && tree.shown === path && old.isConnected && fresh && fresh.textContent !== old.textContent) old.replaceWith(fresh)
   }
 
   function draw() {

@@ -1,7 +1,7 @@
 # Local AI app: design
 
 Date: 2026-12-27
-Status: approved 2026-12-27. Updated the same day with results from the [engine test](../../../engine-test/results/REPORT.md). Steps 1 to 3 of the build order are built. Next is split view.
+Status: approved 2026-12-27. Updated the same day with results from the [engine test](../../../engine-test/results/REPORT.md). All steps of the build order are built. Where the app differs, see [decisions and known gaps](../plans/2026-12-29-app-complete-decisions.md).
 Mockup: [local-ai-app-mockup.html](local-ai-app-mockup.html)
 
 Items marked **(proposed)** were not discussed. They are suggestions to accept or change.

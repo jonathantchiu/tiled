@@ -14,11 +14,16 @@ It needs LM Studio with these two models downloaded:
 - **Read a command before you allow it.** A command runs with your full access and can reach files outside the folder. Undo covers only the chosen folder.
 - After a reply that changed files, `undo` shows what will change back before it does anything. It covers the last reply that changed something, also after a restart. Only the files of that reply change back.
 - A command that takes longer than 2 minutes goes on in the background. The chat stays busy until it ends. Stopping, denying another request or quitting ends the command too.
+- Type `/` to use one of your skills. Keep typing to filter, then press Return. The skill's instructions go along with that one message.
 - The Mac does not fall asleep by itself while the model works. It can while a request waits for your answer, or when you close the lid.
 
 ## Sessions
 
 - The sidebar lists saved chats by folder, the one used last first. One click opens a chat with its history. The model remembers it, but must read it again first. That can take minutes in a long chat.
+- Double-click a chat in the sidebar to add it beside the others. Up to three fit. Shift+Return does the same.
+- Drag a chat by its top to move it. Double-click its top to minimize it into the sidebar. `×` or Cmd+W closes it. It goes on working either way.
+- Drag the gaps to change sizes. Double-click a gap to reset it.
+- The `…` beside a chat, or a right click, renames or deletes it. Deleting is final. The files in its folder stay.
 - `+ new session` or Cmd+N starts another chat. The `+` beside a folder does the same in that folder.
 - A chat goes on working while you look at another one. A green dot that stands still means that it waits for your answer. A blinking dot means that it works.
 - Up to three chats can work at once. They must use the same model, because only one fits in memory.
@@ -27,9 +32,20 @@ It needs LM Studio with these two models downloaded:
 - If a folder was moved or deleted, its chats can still be read. To go on, choose the new folder.
 - Undo in a folder waits until other chats in that folder are finished.
 
+## Files and terminal
+
+- The right side shows the folder of the active chat, with a terminal below it. It folds away while two or more chats are open. Click `files` or `terminal` to bring it back.
+- One click previews a file. A double-click opens it in its normal app. Files that could run something are only shown in Finder.
+- `changed` and `new` mark the files of the last reply that changed something.
+- The terminal is yours. The model cannot see it or type in it. What you run there has no approval box and no undo. Each folder has its own, and quitting ends what runs in it.
+
+## Skills
+
+Skills are read from `~/.claude/skills` and `~/.agents/skills`. The app never changes them. The size beside each one shows how much of the chat it fills. Skills that need tools this app lacks do not fully work. In "just chat" a skill cannot open files or run its scripts.
+
 ## Changing the look
 
-Edit `~/.config/tiled/theme.json`. The app updates when you save. If the file has a mistake, the app keeps the last working look and shows the problem.
+Open `settings` at the bottom of the sidebar, or press Cmd+comma. You can also edit `~/.config/tiled/theme.json`. The app updates when you save. If the file has a mistake, the app keeps the last working look and shows the problem.
 
 ```json
 {
@@ -49,7 +65,7 @@ Edit `~/.config/tiled/theme.json`. The app updates when you save. If the file ha
 | Undo copies of the last 10 changed replies in all chats, and files that undo moved away (`undo/undone`) | `~/Library/Application Support/local.tiled.app/undo` |
 | What the last changed reply of each chat changed | `~/Library/Application Support/local.tiled.app/records` |
 
-Chats and undo copies stay on this Mac. The app cannot delete a chat yet. Undo copies hold complete copies of your folder, including private files in it.
+Chats and undo copies stay on this Mac. Deleting a chat deletes its undo copy too. Undo copies hold complete copies of your folder, including private files in it.
 
 ## Building
 
