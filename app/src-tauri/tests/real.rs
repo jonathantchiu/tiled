@@ -2,7 +2,7 @@
 use app_lib::{
     api::Api,
     ask::Ask,
-    chat::{Answer, Chat, Blocked, ChatEvent as E, Level, Opened, Outcome, Shared, Start},
+    chat::{Answer, Chat, Blocked, ChatEvent as E, Level, Mode, Opened, Outcome, Shared, Start},
     engine::{Engine, Paths},
     history::Past,
 };
@@ -363,6 +363,27 @@ async fn a_missing_folder_can_be_chosen_again() {
     assert!(shown(&t.seen).contains("precious"), "{:#?}", t.seen);
     let o = w.restart(false).await;
     assert_eq!((o.dir, o.blocked), (Some(new), None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn just_chat_has_no_tools_until_it_gets_a_folder() {
+    let mut w = world(false, vec![call("shell", json!({ "command": "cat a.txt" })), say("done")]).await;
+    let (tx, events) = unbounded_channel();
+    let start = Start { title: "talk".into(), dir: None, model: "qwen4-35b-a3b-uncensored-heretic-v3".into(), level: Level::Low };
+    w.chat = Chat::start(w.api.clone(), start, Shared::new(&w.paths.data), tx).await.unwrap();
+    w.events = events;
+    w.turn(Answer::Allow).await;
+    assert!(w.script.lock().unwrap().tools.is_empty(), "it was offered tools");
+    w.chat.relocate(w.dir.clone()).await.unwrap();
+    w.chat.set_mode(Mode::Bypass).await.unwrap();
+    let t = w.turn(Answer::Deny(None)).await;
+    assert_eq!((t.outcome, t.asks.len()), (Outcome::Done, 0), "{:#?}", t.seen);
+    assert!(shown(&t.seen).contains("precious"), "{:#?}", t.seen);
+    assert_eq!(w.script.lock().unwrap().tools[0].len(), 8);
+    assert_eq!(w.restart(false).await.dir, Some(w.dir.clone()));
+    // The chat asks again after a restart.
+    w.script.lock().unwrap().steps.extend([call("shell", json!({ "command": "cat a.txt" })), say("done")]);
+    assert_eq!(w.turn(Answer::Allow).await.asks.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

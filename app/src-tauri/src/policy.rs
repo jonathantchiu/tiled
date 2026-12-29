@@ -65,10 +65,26 @@ pub fn inside(dir: &Path, path: &str) -> Option<PathBuf> {
     resolve(dir, path)?.strip_prefix(root).ok().map(Path::to_path_buf)
 }
 
-/// True for a .env file, named directly or reached through a shortcut.
+fn home() -> Option<PathBuf> {
+    std::env::home_dir()?.canonicalize().ok()
+}
+
+/// True for the person's home folder and every folder that contains it.
+pub fn holds_home(dir: &Path) -> bool {
+    resolve(dir, "").zip(home()).is_some_and(|(dir, home)| home.starts_with(dir))
+}
+
+/// In a chat about the whole home folder, its hidden folders and Library are private. Keys, passwords and app data are there.
+fn is_private(home: &Path, dir: &Path, path: &str) -> bool {
+    let Some((dir, real)) = resolve(dir, "").zip(resolve(dir, path)) else { return true };
+    let first = real.strip_prefix(home).ok().and_then(|rest| rest.iter().next()).map(|part| part.to_string_lossy().to_lowercase());
+    home.starts_with(dir) && first.is_some_and(|name| name.starts_with('.') || name == "library")
+}
+
+/// True for a .env file, named directly or reached through a shortcut, and for what is private in the home folder.
 pub fn is_secret(dir: &Path, path: &str) -> bool {
     let named = |p: &Path| p.file_name().is_some_and(|n| is_env(&n.to_string_lossy()));
-    named(Path::new(path)) || resolve(dir, path).is_none_or(|p| named(&p))
+    named(Path::new(path)) || resolve(dir, path).is_none_or(|p| named(&p)) || home().is_none_or(|home| is_private(&home, dir, path))
 }
 
 fn safe_path(dir: &Path, path: &str) -> bool {
@@ -118,7 +134,7 @@ pub fn auto_allow(dir: &Path, p: &Permission) -> bool {
         "grep" | "glob" => {
             let Some(path) = searched(p).filter(|path| safe_path(dir, path)) else { return false };
             if p.action == "grep" {
-                return !could_show_env(&dir.join(path), p.metadata.get("include").and_then(|i| i.as_str()));
+                return !holds_home(&dir.join(path)) && !could_show_env(&dir.join(path), p.metadata.get("include").and_then(|i| i.as_str()));
             }
             p.resources.iter().all(|r| !r.starts_with('/') && !r.split('/').any(|part| part == ".."))
         }
@@ -252,6 +268,27 @@ mod tests {
         for action in ["edit", "shell", "external_directory", "webfetch", "websearch", "anything"] {
             assert!(!f.ask(action, &["a.txt"], json!({ "root": "." })), "{action}");
         }
+    }
+
+    #[test]
+    fn hidden_folders_and_library_are_private_in_the_home_folder() {
+        let f = folder();
+        let home = f.dir.canonicalize().unwrap();
+        for folder in [".ssh", "Library/Keychains", "Documents/.git"] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        symlink("../.ssh", home.join("Documents/keys")).unwrap();
+        for dir in [&home, &home.join("..")] {
+            let path = |p: &str| home.join(p).display().to_string();
+            for secret in [".ssh/id_ed25519", ".zshrc", "Library/Keychains/login", "library/x", "Documents/keys/id"] {
+                assert!(is_private(&home, dir, &path(secret)), "{secret}");
+            }
+            for open in ["", "Documents/a.txt", "Documents/.git/config"] {
+                assert!(!is_private(&home, dir, &path(open)), "{open}");
+            }
+        }
+        // A chat in one of these folders works there as in any other.
+        assert!(!is_private(&home, &home.join(".ssh"), "config"));
     }
 
     #[test]

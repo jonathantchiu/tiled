@@ -3,7 +3,7 @@ mod common;
 use app_lib::{
     api::Api,
     ask::Kind,
-    chat::{Answer, Blocked, Chat, ChatEvent as E, Level, Opened, Outcome, Shared, Start},
+    chat::{Answer, Blocked, Chat, ChatEvent as E, Level, Mode, Opened, Outcome, Shared, Start},
     history::Past,
     undo::{Change, ChangeKind},
 };
@@ -817,7 +817,124 @@ async fn a_reopened_just_chat_still_has_no_tools() {
     let o = s.reopen().await;
     assert_eq!((o.dir, o.blocked), (None, None));
     assert_eq!(s.fake.requests("/ses_1")[0]["permissions"], json!([{ "action": "*", "resource": "*", "effect": "deny" }]));
-    assert!(s.chat.relocate(s.dir.clone()).await.is_err(), "it must not get a folder");
+}
+
+#[tokio::test]
+async fn just_chat_tells_the_model_once_that_it_has_no_tools() {
+    let mut s = setup_with(false).await;
+    for text in ["find my file", "more"] {
+        s.chat.send(text).await.unwrap();
+        s.fake.finish();
+        s.ended().await;
+    }
+    let sent = s.fake.requests("/prompt");
+    let first = sent[0]["text"].as_str().unwrap();
+    assert!(first.starts_with("find my file") && first.contains("no tools"), "{first}");
+    assert_eq!(sent[1]["text"], "more");
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    assert_eq!(s.fake.requests("/prompt")[0]["text"], "hi");
+    s.fake.finish();
+    s.ended().await;
+}
+
+#[tokio::test]
+async fn just_chat_can_be_given_a_folder() {
+    let mut s = setup_with(false).await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.finish();
+    s.ended().await;
+    assert!(!s.chat.has_folder());
+    s.chat.relocate(s.dir.clone()).await.unwrap();
+    assert!(s.chat.has_folder());
+    assert_eq!(s.fake.requests("/move")[0]["directory"], s.dir.to_str().unwrap());
+    assert_eq!(s.fake.requests("/ses_1").last().unwrap(), &json!({ "metadata": { "app": { "folder": s.dir } }, "permissions": [] }));
+    for text in ["now", "again"] {
+        s.chat.send(text).await.unwrap();
+        s.fake.finish();
+        s.ended().await;
+    }
+    let sent = s.fake.requests("/prompt");
+    let now = sent[1]["text"].as_str().unwrap();
+    assert!(now.starts_with("now") && now.contains("have tools"), "{now}");
+    assert_eq!(sent[2]["text"], "again");
+
+    // It asks like any other chat, also after a restart.
+    let o = s.reopen().await;
+    assert_eq!((o.dir, o.blocked), (Some(s.dir.clone()), None));
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+}
+
+#[tokio::test]
+async fn bypass_allows_everything_and_still_makes_the_copy_first() {
+    let mut s = setup().await;
+    s.chat.set_mode(Mode::Bypass).await.unwrap();
+    s.chat.send("hi").await.unwrap();
+    s.fake.ask("p1", "read", &["link.txt"], Value::Null, false);
+    assert_eq!(s.replied(1).await[0].copied, None, "reading needs no copy");
+    s.fake.ask("p2", "shell", &["rm a.txt"], Value::Null, false);
+    assert_eq!(s.replied(2).await[1].copied.as_deref(), Some("red"));
+    fs::write(s.dir.join("a.txt"), "blue").unwrap();
+    s.fake.edit("p3", ".env");
+    s.fake.ask("p4", "external_directory", &["/etc/*"], Value::Null, true); // its live event was missed
+    assert!(s.replied(4).await.iter().all(|r| r.body["decision"] == "once"));
+    s.fake.finish();
+    let (seen, outcome, _) = s.ended().await;
+    assert_eq!(outcome, Outcome::Done);
+    assert!(!seen.iter().any(|e| matches!(e, E::Ask { .. })), "{seen:#?}");
+    assert!(seen.iter().any(|e| matches!(e, E::UndoReady { .. })));
+}
+
+#[tokio::test]
+async fn bypass_can_be_turned_off_during_a_reply() {
+    let mut s = setup().await;
+    s.chat.set_mode(Mode::Bypass).await.unwrap();
+    s.chat.send("hi").await.unwrap();
+    s.fake.ask("p1", "shell", &["ls"], Value::Null, false);
+    s.replied(1).await;
+    s.chat.set_mode(Mode::Ask).await.unwrap();
+    s.fake.ask("p2", "shell", &["ls"], Value::Null, false);
+    let seen = s.until("p2", |e| matches!(e, E::Ask { ask } if ask.id == "p2")).await;
+    let modes: Vec<Mode> = seen.iter().filter_map(|e| if let E::Mode { mode } = e { Some(*mode) } else { None }).collect();
+    assert_eq!(modes, [Mode::Bypass, Mode::Ask]);
+}
+
+#[tokio::test]
+async fn bypass_does_not_follow_a_chat_that_was_moved() {
+    let mut s = setup().await;
+    s.chat.set_mode(Mode::Bypass).await.unwrap();
+    s.chat.send("hi").await.unwrap();
+    s.fake.state.lock().unwrap().folder = "/elsewhere".into();
+    s.fake.ask("p1", "shell", &["ls"], Value::Null, false);
+    assert_eq!(s.ended().await.1, Outcome::Failed);
+    assert!(s.fake.replies().is_empty());
+}
+
+#[tokio::test]
+async fn bypass_ends_with_the_app_and_with_a_new_folder() {
+    let mut s = setup().await;
+    s.chat.set_mode(Mode::Bypass).await.unwrap();
+    assert_eq!(s.chat.mode(), Mode::Bypass);
+    let other = s.dir.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    s.chat.relocate(other).await.unwrap();
+    assert_eq!(s.chat.mode(), Mode::Ask);
+    s.chat.set_mode(Mode::Bypass).await.unwrap();
+    s.reopen().await;
+    assert_eq!(s.chat.mode(), Mode::Ask);
+}
+
+#[tokio::test]
+async fn allow_edits_shows_as_the_mode_of_the_chat() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    s.fake.edit("p1", "a.txt");
+    s.asked("p1").await;
+    s.chat.answer("p1", Answer::AllowEdits).await.unwrap();
+    s.until("mode", |e| matches!(e, E::Mode { mode: Mode::Edits })).await;
+    assert_eq!(s.chat.mode(), Mode::Edits);
 }
 
 #[tokio::test]

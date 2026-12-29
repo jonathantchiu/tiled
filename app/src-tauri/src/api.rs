@@ -147,10 +147,10 @@ impl Api {
         self.patch(session, json!({ "permissions": nothing_allowed() })).await
     }
 
-    /// Lets the session go on in another folder.
+    /// Lets the session go on in another folder. A "just chat" session gets its tools back.
     pub async fn relocate(&self, session: &str, dir: &Path) -> Result<(), String> {
         self.post(&format!("/api/session/{session}/move"), Some(json!({ "directory": dir }))).await?;
-        self.patch(session, json!({ "metadata": note(Some(dir)) })).await
+        self.patch(session, json!({ "metadata": note(Some(dir)), "permissions": [] })).await
     }
 
     /// Everything on a list that comes in parts.

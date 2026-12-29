@@ -41,8 +41,14 @@ pub fn note(changes: &[Change], undone: bool) -> String {
     format!("{}{}{more}{END}", if undone { UNDID } else { BACK }, names.join(", "))
 }
 
+/// Models that know tools from their training otherwise write commands as text and expect them to run.
+pub const NO_TOOLS: &str = "\n\n(Note: You have no tools in this chat. You cannot search this Mac, open files or run commands, and commands you write do not run. If I ask for that, tell me to click \"no access to files\" below the message box and choose what you may use.)";
+/// For a chat that got a folder after it had none.
+pub const TOOLS: &str = "\n\n(Note: You now have tools in this chat. Use them to search, read and change files and to run commands on this Mac. Do not write commands as text.)";
+
 /// The message as the person wrote it.
 fn without_note(text: &str) -> &str {
+    let text = [NO_TOOLS, TOOLS].iter().find_map(|note| text.strip_suffix(note)).unwrap_or(text);
     let start = if text.ends_with(END) { text.rfind(UNDID).max(text.rfind(BACK)) } else { None };
     &text[..start.unwrap_or(text.len())]
 }
@@ -236,6 +242,13 @@ mod tests {
         }
         let own = "see (Note: this). Read files again before relying on them.)";
         assert_eq!(without_note(own), own);
+    }
+
+    #[test]
+    fn notes_about_tools_are_not_shown() {
+        for note in [NO_TOOLS, TOOLS] {
+            assert_eq!(past(&[user("u1", &format!("next{note}")), idle("succeeded")], None), [Past::You { text: "next".into(), skill: None }]);
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::policy::holds_home;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -23,6 +24,7 @@ pub struct Point {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Unavailable {
+    WholeHome,
     TooManyFiles,
     DiskNotSupported,
     Failed(String),
@@ -31,6 +33,7 @@ pub enum Unavailable {
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
+            Unavailable::WholeHome => write!(f, "a chat about the whole Mac is too large for it"),
             Unavailable::TooManyFiles => write!(f, "this folder has more than 100,000 files"),
             Unavailable::DiskNotSupported => write!(f, "this disk does not support instant copies"),
             Unavailable::Failed(e) => write!(f, "{e}"),
@@ -124,6 +127,9 @@ fn new_id() -> String {
 pub fn take(dir: &Path, store: &Path) -> Result<Point, Unavailable> {
     let failed = |e: io::Error| Unavailable::Failed(e.to_string());
     let dir = dir.canonicalize().map_err(failed)?;
+    if holds_home(&dir) {
+        return Err(Unavailable::WholeHome);
+    }
     fs::create_dir_all(store).map_err(failed)?;
     fs::set_permissions(store, Permissions::from_mode(0o700)).map_err(failed)?;
     let store = store.canonicalize().map_err(failed)?;
@@ -157,6 +163,9 @@ pub fn take(dir: &Path, store: &Path) -> Result<Point, Unavailable> {
 /// Whether a copy would work, without making one.
 pub fn available(dir: &Path, store: &Path) -> Result<(), Unavailable> {
     let failed = |e: io::Error| Unavailable::Failed(e.to_string());
+    if holds_home(dir) {
+        return Err(Unavailable::WholeHome);
+    }
     fs::create_dir_all(store).map_err(failed)?;
     let store = store.canonicalize().map_err(failed)?;
     let (files, _) = walk(dir, &store, MOST_FILES).map_err(failed)?.ok_or(Unavailable::TooManyFiles)?;
@@ -355,6 +364,17 @@ mod tests {
 
     fn change(path: &str, kind: ChangeKind) -> Change {
         Change::new(path, kind)
+    }
+
+    #[test]
+    fn the_whole_home_folder_is_never_copied() {
+        let store = tempfile::tempdir().unwrap();
+        let home = std::env::home_dir().unwrap();
+        for dir in [home.as_path(), home.parent().unwrap()] {
+            assert_eq!(available(dir, store.path()), Err(Unavailable::WholeHome));
+            assert_eq!(take(dir, store.path()), Err(Unavailable::WholeHome));
+        }
+        assert_eq!(fs::read_dir(store.path()).unwrap().count(), 0);
     }
 
     #[test]

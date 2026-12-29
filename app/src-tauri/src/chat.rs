@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     time::{Duration, Instant},
@@ -51,6 +51,19 @@ pub enum Answer {
     Deny(Option<String>),
 }
 
+/// What a chat may do without asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Only reading in its folder.
+    #[default]
+    Ask,
+    /// Also changing files in its folder that undo covers.
+    Edits,
+    /// Everything.
+    Bypass,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
@@ -72,6 +85,7 @@ pub enum ChatEvent {
     Answered { id: String, allowed: bool },
     /// The model has finished writing, but commands it started still run.
     Background { commands: Vec<String> },
+    Mode { mode: Mode },
     UndoReady { changes: Vec<Change> },
     UndoUnavailable { reason: String },
     Context { used: u64, limit: u64 },
@@ -124,7 +138,8 @@ pub struct Chat {
     commands: mpsc::UnboundedSender<Command>,
     api: Api,
     gone: Arc<AtomicBool>,
-    folder: bool,
+    folder: Arc<AtomicBool>,
+    mode: Arc<Mutex<Mode>>,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, String>>;
@@ -134,6 +149,7 @@ enum Command {
     Answer(String, Answer, Reply<()>),
     Stop(Reply<()>),
     SetModel(String, Level, Reply<()>),
+    SetMode(Mode, Reply<()>),
     Shorten(Reply<()>),
     UndoList(Reply<Vec<Change>>),
     Undo(Vec<Change>, Reply<()>),
@@ -157,7 +173,7 @@ impl Chat {
             None => nowhere(&shared.data)?,
         };
         let session = api.create(&s.title, &dir, s.dir.as_ref().map(|_| dir.as_path()), &s.model, s.level).await?;
-        Chat::run(Task { api, session, dir, folder: s.dir.is_some(), shared, out, ..Task::empty() }).await
+        Chat::run(Task { api, session, dir, folder: Arc::new(s.dir.is_some().into()), shared, out, ..Task::empty() }).await
     }
 
     /// Goes on with a saved chat. Nothing it was once allowed to do is still allowed.
@@ -197,7 +213,7 @@ impl Chat {
             blocked,
         };
         let message = messages.iter().rfind(|m| m["type"] == "user").map(|m| text_of(m, "id")).unwrap_or_default();
-        let task = Task { api, session: session.into(), dir, folder: folder.is_some(), shared, out, record, message, blocked, ..Task::empty() };
+        let task = Task { api, session: session.into(), dir, folder: Arc::new(folder.is_some().into()), shared, out, record, message, blocked, ..Task::empty() };
         Ok((Chat::run(task).await?, opened))
     }
 
@@ -206,7 +222,14 @@ impl Chat {
         let (net_in, net) = mpsc::unbounded_channel();
         let (ready, is_ready) = oneshot::channel();
         let listener = tokio::spawn(listen(task.api.clone(), net_in.clone()));
-        let chat = Chat { folder: task.folder, session: task.session.clone(), commands, api: task.api.clone(), gone: task.gone.clone() };
+        let chat = Chat {
+            folder: task.folder.clone(),
+            mode: task.mode.clone(),
+            session: task.session.clone(),
+            commands,
+            api: task.api.clone(),
+            gone: task.gone.clone(),
+        };
         let task = Task { net_in, ready: Some(ready), ..task };
         tokio::spawn(async move {
             task.run(inbox, net).await;
@@ -252,6 +275,13 @@ impl Chat {
     pub async fn set_model(&self, model: &str, level: Level) -> Result<(), String> {
         self.ask(|r| Command::SetModel(model.into(), level, r)).await
     }
+    /// Also possible during a reply. A request that already waits still needs its answer.
+    pub async fn set_mode(&self, mode: Mode) -> Result<(), String> {
+        self.ask(|r| Command::SetMode(mode, r)).await
+    }
+    pub fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap()
+    }
     pub async fn shorten(&self) -> Result<(), String> {
         self.ask(Command::Shorten).await
     }
@@ -264,7 +294,7 @@ impl Chat {
     }
     /// False for "just chat", where the model has no tools.
     pub fn has_folder(&self) -> bool {
-        self.folder
+        self.folder.load(SeqCst)
     }
 
     /// Goes on in another folder, given by its real location.
@@ -350,7 +380,7 @@ struct Task {
     session: String,
     dir: PathBuf,
     /// False for "just chat".
-    folder: bool,
+    folder: Arc<AtomicBool>,
     shared: Shared,
     out: UnboundedSender<ChatEvent>,
     net_in: UnboundedSender<Net>,
@@ -363,7 +393,9 @@ struct Task {
     /// The person's last message.
     message: String,
     turn: Turn,
-    allow_edits: bool,
+    mode: Arc<Mutex<Mode>>,
+    /// What the model must hear about its tools, with the next message.
+    tools_note: &'static str,
     record: Option<Record>,
 }
 
@@ -418,7 +450,7 @@ impl Task {
             api: Api::new("", ""),
             session: String::new(),
             dir: PathBuf::new(),
-            folder: false,
+            folder: Default::default(),
             shared: Shared::new(""),
             out: mpsc::unbounded_channel().0,
             net_in: mpsc::unbounded_channel().0,
@@ -430,7 +462,8 @@ impl Task {
             number: 0,
             message: String::new(),
             turn: Turn::default(),
-            allow_edits: false,
+            mode: Default::default(),
+            tools_note: "",
             record: None,
         }
     }
@@ -440,6 +473,9 @@ impl Task {
     }
 
     async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Command>, mut net: mpsc::UnboundedReceiver<Net>) {
+        if !self.has_folder() {
+            self.tools_note = history::NO_TOOLS;
+        }
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -465,12 +501,29 @@ impl Task {
             Command::Answer(id, answer, r) => drop(r.send(self.answer(&id, answer).await)),
             Command::Stop(r) => drop(r.send(self.stop().await)),
             Command::SetModel(model, level, r) => drop(r.send(self.set_model(&model, level).await)),
+            Command::SetMode(mode, r) => {
+                self.set_mode(mode);
+                let _ = r.send(Ok(()));
+            }
             Command::Shorten(r) => drop(r.send(self.shorten().await)),
             Command::UndoList(r) => drop(r.send(self.undo_list().await)),
             Command::Undo(expected, r) => drop(r.send(self.undo(expected).await)),
             Command::Relocate(dir, r) => drop(r.send(self.relocate(dir).await)),
             Command::Leave => {}
         }
+    }
+
+    fn has_folder(&self) -> bool {
+        self.folder.load(SeqCst)
+    }
+
+    fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap()
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+        self.emit(ChatEvent::Mode { mode });
     }
 
     fn free(&self) -> Result<(), String> {
@@ -484,13 +537,14 @@ impl Task {
 
     async fn send(&mut self, text: &str) -> Result<(), String> {
         self.free()?;
-        if self.folder && (self.blocked.is_some() || !in_place(&self.dir)) {
+        if self.has_folder() && (self.blocked.is_some() || !in_place(&self.dir)) {
             return Err(NO_FOLDER.into());
         }
         let note = self.record.as_ref().and_then(|r| r.tell.as_ref().map(|changes| history::note(changes, r.undone)));
         self.turn = Turn::default();
         self.number += 1;
-        self.message = self.api.prompt(&self.session, &(text.to_string() + &note.unwrap_or_default())).await?;
+        self.message = self.api.prompt(&self.session, &(text.to_string() + &note.unwrap_or_default() + self.tools_note)).await?;
+        self.tools_note = "";
         if let Some(record) = self.record.as_mut().filter(|r| r.tell.is_some()) {
             record.tell = None;
             self.save_record();
@@ -514,15 +568,16 @@ impl Task {
 
     async fn relocate(&mut self, dir: PathBuf) -> Result<(), String> {
         self.free()?;
-        if !self.folder {
-            return Err("This chat has no folder.".into());
-        }
         if !in_place(&dir) {
             return Err(format!("{} is not a folder.", dir.display()));
         }
         self.api.relocate(&self.session, &dir).await?;
         Record::forget(&self.shared.data, &self.session);
-        (self.dir, self.blocked, self.record, self.allow_edits) = (dir, None, None, false);
+        (self.dir, self.blocked, self.record) = (dir, None, None);
+        if !self.folder.swap(true, SeqCst) {
+            self.tools_note = history::TOOLS;
+        }
+        self.set_mode(Mode::Ask);
         Ok(())
     }
 
@@ -889,7 +944,13 @@ impl Task {
                 return;
             }
         }
-        if policy::auto_allow(&self.dir, &p) {
+        let bypass = self.mode() == Mode::Bypass;
+        if bypass || policy::auto_allow(&self.dir, &p) {
+            if bypass && policy::changes_files(&p) {
+                // Without a copy it goes on: the page then says that undo is not available.
+                let _ = self.ready_to_undo().await;
+                self.shared.folders.changes(&self.session);
+            }
             if self.api.allow(&self.session, &p.id).await.is_err() {
                 self.turn.handled.remove(&p.id); // tried again at the next check
             }
@@ -913,7 +974,7 @@ impl Task {
             self.turn.warned.insert(p.id.clone());
             ask.warning = Some(ask.warning.map_or(BOTH.into(), |w| format!("{w} {BOTH}")));
         }
-        if self.allow_edits && !shared && ask.can_allow_edits && self.ready_to_undo().await.is_ok() {
+        if self.mode() == Mode::Edits && !shared && ask.can_allow_edits && self.ready_to_undo().await.is_ok() {
             self.shared.folders.changes(&self.session);
             if self.api.allow(&self.session, &p.id).await.is_err() {
                 self.turn.handled.remove(&p.id);
@@ -996,7 +1057,9 @@ impl Task {
         self.turn.asked.remove(id);
         self.emit(ChatEvent::Answered { id: id.into(), allowed });
         if answer == Answer::AllowEdits && ask::describe(&self.dir, &p, None).can_allow_edits {
-            self.allow_edits = true;
+            if self.mode() == Mode::Ask {
+                self.set_mode(Mode::Edits);
+            }
             let shared = self.shared.folders.others_change(&self.session, &self.dir);
             for other in self.turn.asked.values().filter(|_| !shared).cloned().collect::<Vec<_>>() {
                 if ask::describe(&self.dir, &other, None).can_allow_edits && self.api.allow(&self.session, &other.id).await.is_ok() {
