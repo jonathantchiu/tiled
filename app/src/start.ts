@@ -1,11 +1,11 @@
 import type { Bridge } from './bridge.ts'
 import { button, el, paneHeader } from './dom.ts'
-import { modelPicker, type Choice } from './menus.ts'
+import { accessPicker, modelPicker, type Choice } from './menus.ts'
 import { MUSE, QWEN } from './models.ts'
 import { folders } from './sessions.ts'
 import { skillPicker } from './slash.ts'
 import { tidyFolder, tooWide, WIDE } from './text.ts'
-import type { Session } from './types.ts'
+import type { Mode, Session } from './types.ts'
 
 const RECENT = 'recent-folders'
 const MOST = 4
@@ -25,7 +25,7 @@ export interface StartPage {
 
 /** The page for a new session. There is one, so what was typed stays. */
 export function startPage(bridge: Bridge, home: string, short: (dir: string) => string, does: {
-  begin(text: string, skill: string | null, dir: string | null, choice: Choice): void
+  begin(text: string, skill: string | null, dir: string | null, choice: Choice, mode: Mode): void
   close(page: HTMLElement): void
   say(text: string): void
 }): StartPage {
@@ -33,11 +33,13 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
   let recent: string[] = []
   try {
     const saved: unknown = JSON.parse(localStorage.getItem(RECENT) ?? '[]')
-    if (Array.isArray(saved)) recent = saved.filter(d => typeof d === 'string').slice(0, MOST)
+    if (Array.isArray(saved)) recent = saved.filter(d => typeof d === 'string' && d !== home).slice(0, MOST)
   } catch { /* An unreadable list only means no recent folders. */ }
-  let folder: string | null = recent[0] ?? null
+  let folder: string | null = recent[0] ?? home
   const fitting = (): Choice => (folder ? { model: MUSE, level: 'high' } : { model: QWEN, level: 'low' })
   let choice = fitting()
+  /** For the next session only. */
+  let mode: Mode = 'ask'
   /** The person chose a model, so picking a folder no longer changes it. */
   let chosen = false
   const count = new Map<string, number>()
@@ -53,10 +55,15 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
 
   function choose(dir: string | null) {
     folder = dir
-    if (dir && !recent.includes(dir)) recent = [dir, ...recent].slice(0, MOST)
+    if (dir && dir !== home && !recent.includes(dir)) recent = [dir, ...recent].slice(0, MOST)
     if (!chosen) choice = fitting()
+    if (mode === 'edits') allow('ask')
     picker.show()
     draw()
+  }
+  function allow(next: Mode) {
+    mode = next
+    access.show()
   }
   function draw() {
     const option = (dir: string | null, name: string, about: string) => {
@@ -68,7 +75,8 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
       if (n) b.append(el('em', '', `${n} session${n === 1 ? '' : 's'}`))
       return b
     }
-    list.replaceChildren(...recent.map(d => option(d, base(d), short(d))), option(null, 'just chat', 'no folder, so replies start sooner'))
+    list.replaceChildren(...recent.map(d => option(d, base(d), short(d))), option(home, 'whole Mac', 'finds files anywhere, asks before it acts'), option(null, 'just chat', 'only talks: no files, no commands'))
+    access.element.hidden = !folder
     wide.hidden = !folder || !tooWide(folder, home)
   }
   typed.onkeydown = e => {
@@ -115,7 +123,8 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
     skills.set(null)
     put('')
     prepared = false
-    does.begin(first, skill, folder, choice)
+    does.begin(first, skill, folder, choice, mode)
+    allow('ask')
   }
   let prepared = false
   text.oninput = () => {
@@ -135,7 +144,8 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
     ;[choice, chosen, prepared] = [c, true, false]
     picker.show()
   })
-  foot.append(picker.element, go)
+  const access = accessPicker(foot, () => mode, { set: allow, whole() {}, folder() {}, edits: () => !!folder && !tooWide(folder, home) })
+  foot.append(picker.element, access.element, go)
   put('')
   draw()
   const element = el('main', 'tile chat starting', paneHeader(() => does.close(element), el('b', '', 'new session')), el('div', 'start', el('div', '', el('h3', '', 'Which folder should this work in?'), list, more, typed, wide, box, error)))
@@ -151,6 +161,7 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
       put(text.value.trim() ? `${first}\n${text.value}` : first, why)
     },
     used(dir) {
+      if (dir === home) return
       recent = [dir, ...recent.filter(d => d !== dir)].slice(0, MOST)
       // Not the choice on the page: the person may already be choosing for the next session.
       localStorage.setItem(RECENT, JSON.stringify(recent))
@@ -161,7 +172,7 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
       for (const f of folders(all)) {
         if (!f.dir) continue
         count.set(f.dir, f.sessions.length)
-        if (!recent.includes(f.dir) && recent.length < MOST) recent.push(f.dir)
+        if (f.dir !== home && !recent.includes(f.dir) && recent.length < MOST) recent.push(f.dir)
       }
       draw()
     },

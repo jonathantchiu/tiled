@@ -256,7 +256,7 @@ mod tests {
         ChatEvent::Ended { outcome: Outcome::Done, error: None }
     }
     fn asks() -> ChatEvent {
-        let ask = Ask { id: "p".into(), kind: Kind::Edit, title: String::new(), detail: vec![], patch: None, files: vec![], can_allow_edits: false, can_change: true, warning: None };
+        let ask = Ask { id: "p".into(), kind: Kind::Edit, title: String::new(), detail: vec![], patch: None, files: vec![], can_allow_edits: false, can_change: true, warning: None, no_undo: false };
         ChatEvent::Ask { ask }
     }
 

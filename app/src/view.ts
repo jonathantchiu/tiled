@@ -15,7 +15,7 @@ import { startPage } from './start.ts'
 import { changed, explain, problemOf } from './state.ts'
 import { tooWide } from './text.ts'
 import type { Look } from './theme.ts'
-import type { Session } from './types.ts'
+import type { Mode, Session } from './types.ts'
 
 /** One of up to three places beside each other. */
 interface Column {
@@ -29,7 +29,7 @@ const DOUBLE = 230
 
 export function page(root: HTMLElement, bridge: Bridge, hello: Hello, look: Look): void {
   const { home } = hello
-  const short = (dir: string) => (dir === home || dir.startsWith(home + '/') ? '~' + dir.slice(home.length) : dir)
+  const short = (dir: string) => (dir === home ? 'whole Mac' : dir.startsWith(home + '/') ? '~' + dir.slice(home.length) : dir)
   const base = (dir: string) => dir.split('/').pop() || dir
 
   /** Every chat that was opened or started. They go on working while they are not on screen. */
@@ -74,7 +74,7 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello, look: Look
     more,
     settings: toggleSettings,
     retry: () => void loadSessions(),
-    short,
+    short, home,
   })
   const side = sidePane(bridge, look.now(), say, toggleSide)
   const app = el('div', 'app')
@@ -334,7 +334,7 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello, look: Look
     redraw()
   }
   const frame: Frame = {
-    bridge, say, short,
+    bridge, say, short, home,
     wide: dir => tooWide(dir, home),
     title: session => sessions.find(s => s.id === session)?.title,
     changed: redraw,
@@ -388,7 +388,7 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello, look: Look
     }
   }
 
-  async function begin(text: string, skill: string | null, dir: string | null, choice: Choice) {
+  async function begin(text: string, skill: string | null, dir: string | null, choice: Choice, mode: Mode) {
     const title = titleOf(text) || `/${skill}`
     const chat = chatPane({ title, dir, ...choice }, frame)
     chat.dispatch({ type: 'sent', text, ...(skill && { skill }) })
@@ -410,6 +410,9 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello, look: Look
       else put(column, null)
       return
     }
+    const session = chat.session()!
+    // When this fails, the chat asks first and shows it.
+    if (dir && mode !== 'ask') await bridge.setMode(session, mode).catch(e => say(explain(problemOf(e), '').text))
     await chat.deliver(text, skill)
   }
 
@@ -476,13 +479,14 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello, look: Look
   }
 
   /* ---- settings ---- */
-  let settings: HTMLElement | null = null
+  let settings: ReturnType<typeof settingsPage> | null = null
   function toggleSettings() {
     closeMenus()
-    if (settings?.isConnected) return settings.remove()
+    if (settings?.element.isConnected) return settings.element.remove()
     settings ??= settingsPage(bridge, look, say, toggleSettings)
-    root.append(settings)
-    settings.querySelector('button')?.focus({ preventScroll: true })
+    root.append(settings.element)
+    void settings.check()
+    settings.element.querySelector('button')?.focus({ preventScroll: true })
   }
   look.onChange(theme => {
     side.paint(theme)
@@ -494,12 +498,13 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello, look: Look
     panes.get(session)?.dispatch(event)
     if (event.type === 'toolDone' || event.type === 'undoReady') side.refresh()
   })
+  bridge.onShow(session => open(session, 'here'))
   addEventListener('pointerdown', e => {
     if (!(e.target as Element).closest('.pop, [data-menu]')) closeMenus()
   })
   addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      const inSettings = settings?.contains(document.activeElement)
+      const inSettings = settings?.element.contains(document.activeElement)
       if (inSettings) toggleSettings()
       else if (!(e.target instanceof HTMLTextAreaElement)) closeMenus() // a message box closes its own list
     }
@@ -511,7 +516,10 @@ export function page(root: HTMLElement, bridge: Bridge, hello: Hello, look: Look
     } else active.pane?.key(e)
   }, true)
   addEventListener('resize', size)
-  addEventListener('focus', side.refresh)
+  addEventListener('focus', () => {
+    side.refresh()
+    if (settings?.element.isConnected) void settings.check()
+  })
   setInterval(() => {
     for (const c of columns) c.pane?.tick()
     showTime()

@@ -1,11 +1,13 @@
 //! What the page can ask for, and everything that must be stopped when the app quits.
 use crate::{
     api::Api,
-    chat::{self, Answer, Chat, ChatEvent, Level, Opened, Shared, Start},
+    ask::Ask,
+    chat::{self, Answer, Chat, ChatEvent, Level, Mode, Opened, Shared, Start},
     chats::Chats,
     engine::{Engine, Paths},
     files::{self, Listing, Preview},
     models::{self, Memory, ModelError, Models},
+    notices::{self, Allowed, Pressed},
     record::{self, Record},
     skills::{self, Skill},
     terminal::Terminals,
@@ -14,6 +16,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -48,6 +51,8 @@ pub struct App {
     engine: tokio::sync::Mutex<Option<Engine>>,
     chats: Chats,
     terminals: Terminals,
+    /// The requests that wait for an answer, by session and name.
+    asks: Mutex<HashMap<(String, String), Ask>>,
     /// Chats are opened one at a time, so that none is opened twice.
     opening: tokio::sync::Mutex<()>,
 }
@@ -56,6 +61,16 @@ type Outcome<T> = Result<T, ModelError>;
 
 fn failed(e: impl ToString) -> ModelError {
     ModelError::Failed(e.to_string())
+}
+
+/// For a notification. The page has its own words, with buttons.
+fn in_words(problem: ModelError) -> String {
+    match problem {
+        ModelError::Failed(why) => why,
+        ModelError::NoLmStudio => "LM Studio is not installed, or was moved.".into(),
+        ModelError::NotDownloaded(model) => format!("{model} is not downloaded."),
+        _ => "The model could not be loaded.".into(),
+    }
 }
 
 /// The page has its own answer to a missing folder.
@@ -72,6 +87,7 @@ impl App {
             engine: Default::default(),
             chats: Default::default(),
             terminals: Default::default(),
+            asks: Default::default(),
             opening: Default::default(),
         }
     }
@@ -104,21 +120,76 @@ impl App {
         let number = self.chats.put(&session, chat.clone(), model);
         tauri::async_runtime::spawn(async move {
             while let Some(event) = events.recv().await {
-                if !handle.state::<App>().chats.follow(&session, number, &event) {
+                let app = handle.state::<App>();
+                if !app.chats.follow(&session, number, &event) {
                     break;
                 }
+                app.notice(&handle, &session, &event);
                 let _ = handle.emit("chat", (&session, event));
             }
         });
         chat
     }
 
+    /// Notifies about a request when the person is not in this app.
+    fn notice(&self, handle: &AppHandle, session: &str, event: &ChatEvent) {
+        let key = |id: &str| (session.to_string(), id.to_string());
+        match event {
+            ChatEvent::Ask { ask } => {
+                self.asks.lock().unwrap().insert(key(&ask.id), ask.clone());
+                if !handle.webview_windows().values().any(|w| w.is_focused().unwrap_or(false)) {
+                    self.notify(handle, session, ask.id.clone(), None);
+                }
+            }
+            ChatEvent::Answered { id, .. } => {
+                self.asks.lock().unwrap().remove(&key(id));
+                notices::clear(session, id);
+            }
+            _ => {}
+        }
+    }
+
+    fn notify(&self, handle: &AppHandle, session: &str, id: String, problem: Option<String>) {
+        let (handle, session) = (handle.clone(), session.to_string());
+        tauri::async_runtime::spawn(async move {
+            let app = handle.state::<App>();
+            let title = match app.api().await {
+                Ok(api) => api.info(&session).await.map(|info| info.title).unwrap_or_default(),
+                Err(_) => String::new(),
+            };
+            // It may have been answered in the meantime.
+            let asks = app.asks.lock().unwrap();
+            if let Some(ask) = asks.get(&(session.clone(), id.clone())) {
+                notices::show(&session, &id, &title, &notices::words(ask, problem.as_deref()));
+            }
+        });
+    }
+
+    async fn answer(&self, session: &str, id: &str, answer: Answer) -> Outcome<()> {
+        let gone = || failed("This request is no longer waiting.");
+        let mut stops = self.chats.stops(session).ok_or_else(gone)?;
+        let (chat, model) = self.chats.get(session).zip(self.chats.model(session)).ok_or_else(gone)?;
+        if !self.chats.is_working(session) {
+            return Err(gone());
+        }
+        // The model unloads after 10 idle minutes, and an answer can take longer than that.
+        if answer != Answer::Deny(None) && !self.load(&mut stops, model, true).await? {
+            return Err(gone());
+        }
+        chat.answer(id, answer).await.map_err(failed)
+    }
+
     async fn open(&self, handle: &AppHandle, session: &str) -> Outcome<(Arc<Chat>, Opened)> {
-        if let Some(old) = self.chats.get(session) {
+        let old = self.chats.get(session);
+        if let Some(old) = &old {
             old.leave();
         }
         let (out, events) = mpsc::unbounded_channel();
         let (chat, opened) = Chat::open(self.api().await.map_err(failed)?, session, self.shared.clone(), out).await.map_err(failed)?;
+        if let Some(old) = old {
+            // Only the engine was started again, so the person's choice stays.
+            chat.set_mode(old.mode()).await.map_err(failed)?;
+        }
         Ok((self.add(handle, chat, opened.model.clone(), events), opened))
     }
 
@@ -160,6 +231,9 @@ impl App {
         .await;
         for chat in self.chats.clear() {
             chat.leave(); // an answer that waits for its model may still hold it
+        }
+        for (session, id) in std::mem::take(&mut *self.asks.lock().unwrap()).into_keys() {
+            notices::clear(&session, &id);
         }
     }
 
@@ -240,6 +314,9 @@ pub async fn open(handle: AppHandle, app: State<'_, App>, session: String) -> Ou
 #[tauri::command]
 pub async fn send(handle: AppHandle, app: State<'_, App>, session: String, text: String, skill: Option<String>, anyway: bool) -> Outcome<bool> {
     let (chat, model, mut stops) = app.claim(&handle, &session, false).await?;
+    if chat.has_folder() && chat.mode() != Mode::Bypass {
+        notices::ask_permission();
+    }
     let text = match skill.map(|name| skills::attach(&app.paths.home, &text, &name, chat.has_folder())) {
         Some(Err(why)) => {
             app.chats.release(&session);
@@ -260,17 +337,46 @@ pub async fn send(handle: AppHandle, app: State<'_, App>, session: String, text:
 
 #[tauri::command]
 pub async fn answer(app: State<'_, App>, session: String, id: String, answer: Answer) -> Outcome<()> {
-    let gone = || failed("This request is no longer waiting.");
-    let mut stops = app.chats.stops(&session).ok_or_else(gone)?;
-    let (chat, model) = app.chats.get(&session).zip(app.chats.model(&session)).ok_or_else(gone)?;
-    if !app.chats.is_working(&session) {
-        return Err(gone());
-    }
-    // The model unloads after 10 idle minutes, and an answer can take longer than that.
-    if answer != Answer::Deny(None) && !app.load(&mut stops, model, true).await? {
-        return Err(gone());
-    }
-    chat.answer(&id, answer).await.map_err(failed)
+    app.answer(&session, &id, answer).await
+}
+
+/// The person used a notification.
+pub fn pressed(handle: &AppHandle, session: String, id: String, pressed: Pressed) {
+    let handle = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let app = handle.state::<App>();
+        let answer = match pressed {
+            Pressed::Allow => Answer::Allow,
+            Pressed::Deny => Answer::Deny(None),
+            Pressed::Show => {
+                for window in handle.webview_windows().values() {
+                    let _ = window.unminimize().and_then(|()| window.show()).and_then(|()| window.set_focus());
+                }
+                let _ = handle.emit("show", session);
+                return;
+            }
+        };
+        if let Err(why) = app.answer(&session, &id, answer).await {
+            // Nothing is shown when the request is gone.
+            app.notify(&handle, &session, id, Some(in_words(why)));
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn notifications() -> Allowed {
+    notices::allowed().await
+}
+
+#[tauri::command]
+pub fn notification_settings(handle: AppHandle) {
+    notices::open_settings(&handle.config().identifier);
+}
+
+/// What the chat may do without asking. It ends with the app.
+#[tauri::command]
+pub async fn set_mode(handle: AppHandle, app: State<'_, App>, session: String, mode: Mode) -> Outcome<()> {
+    app.chat(&handle, &session).await?.set_mode(mode).await.map_err(failed)
 }
 
 #[tauri::command]

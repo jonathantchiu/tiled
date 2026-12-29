@@ -1,5 +1,5 @@
 import { modelOf } from './models.ts'
-import type { Ask, Change, ChatEvent, Opened, Past, Problem } from './types.ts'
+import type { Ask, Change, ChatEvent, Mode, Opened, Past, Problem } from './types.ts'
 
 export type Entry =
   | { kind: 'you'; text: string; skill?: string }
@@ -25,6 +25,7 @@ export interface ChatState {
   speed: number | null
   /** Why undo is not possible in this turn. */
   noUndo: string | null
+  mode: Mode
 }
 
 /** Things the person does, next to what the chat core reports. */
@@ -40,7 +41,7 @@ export type PageEvent =
   | { type: 'problem'; text: string }
   | { type: 'relocated'; dir: string }
 
-export const empty = (dir: string | null = null): ChatState => ({ dir, entries: [], busy: null, context: null, speed: null, noUndo: null })
+export const empty = (dir: string | null = null): ChatState => ({ dir, entries: [], busy: null, context: null, speed: null, noUndo: null, mode: 'ask' })
 
 function label(name: string, input: Record<string, unknown>, dir: string | null): string {
   const text = (key: string) => {
@@ -160,6 +161,8 @@ export function reduce(state: ChatState, event: PageEvent, now: number): ChatSta
       const undo = state.entries.findLast(e => e.kind === 'undo')
       return editUndo({ stage: 'offer', undone: undo?.kind === 'undo' && !undo.undone })
     }
+    case 'mode':
+      return { ...state, mode: event.mode }
     case 'undoUnavailable':
       return { ...state, noUndo: event.reason }
     case 'background':

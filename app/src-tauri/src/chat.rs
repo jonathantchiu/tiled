@@ -989,6 +989,7 @@ impl Task {
                 self.emit(ChatEvent::UndoUnavailable { reason });
             }
         }
+        ask.no_undo = self.turn.no_undo && policy::changes_files(&p);
         self.turn.asked.insert(p.id.clone(), p);
         self.emit(ChatEvent::Ask { ask });
     }

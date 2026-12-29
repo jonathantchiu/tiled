@@ -28,6 +28,9 @@ pub struct Ask {
     /// Allowing it could change something, so the person must know when undo is not possible.
     pub can_change: bool,
     pub warning: Option<String>,
+    /// It can change something, and undo is known not to work. For notifications: the page knows it already.
+    #[serde(skip)]
+    pub no_undo: bool,
 }
 
 /// `input` is what the model passed to the tool, when known. It holds the exact command.
@@ -42,6 +45,7 @@ pub fn describe(dir: &Path, p: &Permission, input: Option<&Value>) -> Ask {
         can_allow_edits: false,
         can_change: changes_files(p),
         warning: None,
+        no_undo: false,
     };
     let leads_outside = |paths: &[String]| paths.iter().any(|f| inside(dir, f).is_none());
     let real = |f: &String| resolve(dir, f).map_or(f.clone(), |r| r.display().to_string());

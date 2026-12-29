@@ -64,3 +64,8 @@ test('a chat that got a new folder can no longer undo in the old one', () => {
   assert.equal(s.dir, '/new')
   assert.ok(s.entries[0]!.kind === 'undo' && s.entries[0]!.stage === 'old')
 })
+
+test('the home folder is called the whole Mac', () => {
+  const at = (dir: string) => ({ id: dir, title: dir, dir, used: 1 })
+  assert.deepEqual(folders([at('/Users/me'), at('/Users/me/code')], '/Users/me').map(f => f.name), ['whole Mac', 'code'])
+})

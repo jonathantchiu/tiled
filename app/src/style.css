@@ -154,6 +154,10 @@ textarea::placeholder, .path::placeholder { color: var(--dim); opacity: 1 }
 .chat > .foot { padding-bottom: 9px }
 .pick { display: flex; align-items: center; gap: 8px; padding: 3px 9px; border-radius: calc(var(--rad) * .5); white-space: nowrap }
 .chat > .foot > .pick:first-child { margin-left: -9px } .chat > .foot > .pick.r { margin-right: -9px }
+.pick { min-width: 0 } .pick span { overflow: hidden; text-overflow: ellipsis } .pick .tri, .pick .ring, .pick.r { flex: none }
+.foot { container-type: inline-size } .pick .brief { display: none }
+@container (max-width: 520px) { .pick .long { display: none } .pick .brief { display: inline } }
+.pick.free { color: var(--hot) }
 .pick:hover, .pick[aria-expanded=true] { background: var(--sel); color: var(--text) }
 .r { margin-left: auto }
 .tri { flex: none; border: 5px solid transparent; border-top: 7px solid currentColor; border-bottom: 0 }
@@ -235,3 +239,4 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px;
 .toast, .theme-error { position: fixed; left: 50%; bottom: 130px; transform: translateX(-50%); z-index: 20; max-width: 90%; padding: 7px 17px; border-radius: var(--rad); background: var(--hot); color: var(--on-hot); pointer-events: none }
 .theme-error { bottom: auto; top: 14px; font-size: 14px }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important } }
+.notices { margin: 8px 10px 4px }

@@ -1,4 +1,8 @@
 export type Level = 'low' | 'high'
+/** What a chat may do without asking. Matches Mode in chat.rs. */
+export type Mode = 'ask' | 'edits' | 'bypass'
+/** Whether notifications of this app are shown. Matches Allowed in notices.rs. */
+export type Notices = 'unasked' | 'off' | 'brief' | 'lasting'
 export type Kind = 'edit' | 'command' | 'outside' | 'secret' | 'web' | 'other'
 export interface Ask {
   id: string
@@ -31,6 +35,7 @@ export type ChatEvent =
   | { type: 'ask'; ask: Ask }
   | { type: 'answered'; id: string; allowed: boolean }
   | { type: 'background'; commands: string[] }
+  | { type: 'mode'; mode: Mode }
   | { type: 'undoReady'; changes: Change[] }
   | { type: 'undoUnavailable'; reason: string }
   | { type: 'context'; used: number; limit: number }

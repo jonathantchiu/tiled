@@ -25,6 +25,7 @@ export interface Does {
   fresh(dir?: string | null): void
   retry(): void
   short(dir: string): string
+  home: string
 }
 
 export function saved<T>(key: string, read: (value: unknown) => T): T {
@@ -68,7 +69,7 @@ export function sidebar(does: Does): Sidebar {
   }
   function draw(next: List) {
     look = next
-    const groups = folders(next.sessions).map(f => ({ ...f, off: folded.has(f.dir ?? ''), dots: f.sessions.map(s => next.dot(s.id)) }))
+    const groups = folders(next.sessions, does.home).map(f => ({ ...f, off: folded.has(f.dir ?? ''), dots: f.sessions.map(s => next.dot(s.id)) }))
     // Text arrives many times a second, but the list seldom changes.
     const now = JSON.stringify([groups, next.current, next.shown, next.note, next.failed])
     if (now === drawn) return

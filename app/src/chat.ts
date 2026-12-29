@@ -1,18 +1,19 @@
 import type { Bridge } from './bridge.ts'
 import { button, el, paneHeader } from './dom.ts'
 import { draw, type Actions } from './entries.ts'
-import { closeMenus, menu, modelPicker, type Choice } from './menus.ts'
+import { accessPicker, closeMenus, menu, modelPicker, type Choice } from './menus.ts'
 import { modelOf, MUSE, QWEN } from './models.ts'
 import { skillPicker } from './slash.ts'
 import { answerKey, empty, explain, problemOf, reduce, reopened, type ChatState, type Entry, type PageEvent } from './state.ts'
 import { clock, WIDE } from './text.ts'
-import type { Opened } from './types.ts'
+import type { Mode, Opened } from './types.ts'
 
 /** What a chat needs from the page around it. */
 export interface Frame {
   bridge: Bridge
   say(text: string): void
   short(dir: string): string
+  home: string
   /** True for the home folder and anything above it. */
   wide(dir: string): boolean
   /** The title of another chat. */
@@ -149,7 +150,13 @@ export function chatPane(about: About, frame: Frame): Pane {
   context.setAttribute('aria-label', 'How full this chat is')
   const foot = el('div', 'foot')
   const picker = modelPicker(foot, () => ({ model, level }), c => void change(c))
-  foot.append(picker.element, context)
+  const access = accessPicker(foot, () => (dir ? state.mode : null), {
+    set: mode => void allow(mode),
+    whole: () => void giveFolder(frame.home),
+    folder: () => void pickFolder(),
+    edits: () => !!dir && !frame.wide(dir),
+  })
+  foot.append(picker.element, access.element, context)
   const element = el('main', 'tile chat', header, log, jump, trouble, form, foot)
 
   function label() {
@@ -157,8 +164,24 @@ export function chatPane(about: About, frame: Frame): Pane {
     where.textContent = dir ? frame.short(dir) : 'just chat'
     element.setAttribute('aria-label', title)
     picker.show()
+    access.show()
   }
   label()
+
+  async function allow(mode: Mode) {
+    if (!session || opening) return say('This chat is not open yet.')
+    try {
+      await bridge.setMode(session, mode)
+    } catch (e) {
+      return say(words(e).text)
+    }
+    // What already waits is covered too.
+    for (const e of state.entries) {
+      if (e.kind !== 'ask' || !(mode === 'bypass' || (mode === 'edits' && e.ask.canAllowEdits))) continue
+      const problem = await does.answer(e.ask.id, { kind: 'allow' })
+      if (problem) return say(problem)
+    }
+  }
 
   /** True when the chat now uses this model. */
   async function change(to: Choice): Promise<boolean> {
@@ -243,29 +266,34 @@ export function chatPane(about: About, frame: Frame): Pane {
     trouble.replaceChildren(el('b', '', text), el('div', 'row', ...buttons))
     trouble.hidden = false
   }
+  async function pickFolder() {
+    const picked = await bridge.pickFolder().catch(() => null)
+    if (!picked) return
+    if (!frame.wide(picked)) return giveFolder(picked)
+    showTrouble(WIDE, button('', 'use it anyway', () => void giveFolder(picked)), button('', 'choose another folder', () => void pickFolder()))
+  }
+  async function giveFolder(picked: string) {
+    if (state.busy) return say(WAIT)
+    if (!session || opening) return say('This chat is not open yet.')
+    const had = dir
+    try {
+      dir = await bridge.relocate(session, picked)
+    } catch (e) {
+      return say(words(e).text)
+    }
+    blocked = null
+    trouble.hidden = true
+    dispatch({ type: 'relocated', dir })
+    label()
+    frame.moved(session, dir)
+    // The person most likely wants what the chat could not do before.
+    const last = state.entries.findLast(e => e.kind === 'you')
+    if (!had && !box.value && last?.kind === 'you') setBox(last.text)
+    if (active) box.focus({ preventScroll: true })
+  }
   function askFolder() {
     const what = blocked === 'moved' ? 'The engine moved this chat to another folder.' : `The folder ${dir ? frame.short(dir) : ''} was moved or deleted.`
-    const pick = async () => {
-      const picked = await bridge.pickFolder().catch(() => null)
-      if (!picked) return
-      if (!frame.wide(picked)) return use(picked)
-      showTrouble(WIDE, button('', 'use it anyway', () => void use(picked)), button('', 'choose another folder', () => void pick()))
-    }
-    const use = async (picked: string) => {
-      if (!session) return
-      try {
-        dir = await bridge.relocate(session, picked)
-      } catch (e) {
-        return say(words(e).text)
-      }
-      blocked = null
-      trouble.hidden = true
-      dispatch({ type: 'relocated', dir })
-      label()
-      frame.moved(session, dir)
-      if (active) box.focus({ preventScroll: true })
-    }
-    showTrouble(`${what} You can still read this chat.`, button('', 'choose its new folder', () => void pick()))
+    showTrouble(`${what} You can still read this chat.`, button('', 'choose its new folder', () => void pickFolder()))
   }
 
   async function deliver(text: string, skill: string | null, anyway = false) {
@@ -368,6 +396,7 @@ export function chatPane(about: About, frame: Frame): Pane {
     log.classList.toggle('working', !!busy)
     stop.hidden = !busy
     mark.hidden = !!busy
+    access.show()
     hint()
     const c = state.context
     context.hidden = !c

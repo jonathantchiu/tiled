@@ -7,6 +7,7 @@ pub mod engine;
 pub mod files;
 pub mod history;
 pub mod models;
+pub mod notices;
 pub mod policy;
 pub mod record;
 pub mod skills;
@@ -80,6 +81,9 @@ pub fn run() {
             app::answer,
             app::stop,
             app::set_model,
+            app::set_mode,
+            app::notifications,
+            app::notification_settings,
             app::shorten,
             app::undo_list,
             app::undo,
@@ -123,6 +127,8 @@ pub fn run() {
             // The engine is packaged next to the app's own program.
             let engine = std::env::current_exe()?.with_file_name("opencode");
             app.manage(App::new(Paths { data: app.path().app_data_dir()?, engine, home }));
+            let handle = app.handle().clone();
+            notices::start(move |session, ask, pressed| app::pressed(&handle, session, ask, pressed));
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 // Started early so the first message does not wait. A problem is reported when a chat needs it.

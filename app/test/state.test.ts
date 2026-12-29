@@ -187,3 +187,11 @@ test('another chat with another model is named', () => {
   assert.deepEqual(explain(p, 'muse 1.5', () => 'fix login bug'), { text: '“fix login bug” is working with qwen4. Only one model fits in memory.', offer: 'share' })
   assert.match(explain(p, 'muse 1.5').text, /^Another chat is working/)
 })
+
+test('a chat asks first until its mode changes', () => {
+  const chat = empty('/x')
+  assert.equal(chat.mode, 'ask')
+  const free = reduce(chat, { type: 'mode', mode: 'bypass' }, 0)
+  assert.equal(free.mode, 'bypass')
+  assert.equal(reduce(free, { type: 'ended', outcome: 'done', error: null }, 1).mode, 'bypass')
+})

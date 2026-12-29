@@ -1,14 +1,22 @@
 import type { Bridge } from './bridge.ts'
 import { button, el } from './dom.ts'
 import { explain, problemOf } from './state.ts'
+import type { Notices } from './types.ts'
 import { PALETTES, repaint, type Color, type Look, type Theme } from './theme.ts'
 
 const COLORS: [Color, string][] = [
   ['bg', 'behind'], ['pane', 'panes'], ['text', 'text'], ['hot', 'highlight'], ['ok', 'model and allow'], ['link', 'links and commands'],
 ]
 
-/** Colors, gaps and corners. Every change shows at once and is saved in theme.json. */
-export function settingsPage(bridge: Bridge, look: Look, say: (text: string) => void, close: () => void): HTMLElement {
+const NOTICES: Record<Notices, string> = {
+  unasked: 'macOS asks when a chat first works in a folder',
+  off: 'off, so you only see requests in the app',
+  brief: 'on, but they disappear after a few seconds. Choose the persistent style to keep them.',
+  lasting: 'on, and they stay until you answer',
+}
+
+/** Colors, gaps and corners, and whether notifications work. Every change of the look shows at once and is saved in theme.json. */
+export function settingsPage(bridge: Bridge, look: Look, say: (text: string) => void, close: () => void): { element: HTMLElement; check(): Promise<void> } {
   let theme = look.now()
   let timer = 0
   let changes = 0
@@ -69,10 +77,17 @@ export function settingsPage(bridge: Bridge, look: Look, say: (text: string) => 
     if (element.isConnected) draw()
   })
 
+  const notices = el('p', 'c-dim')
+  const check = async () => {
+    const now = await bridge.notifications().catch(() => 'off' as const)
+    notices.textContent = NOTICES[now]
+  }
+
   const shut = button('', '×', close)
   shut.setAttribute('aria-label', 'Close settings')
   const element = el('section', 'tile settings', el('h2', '', 'look', shut), palettes, el('hr'), ...pickers.map(p => p.row), el('hr'), ...sliders.map(s => s.row),
-    el('p', 'c-dim', 'Saved in ~/.config/tiled/theme.json. You can also edit that file.'))
+    el('p', 'c-dim', 'Saved in ~/.config/tiled/theme.json. You can also edit that file.'),
+    el('hr'), el('div', 'ln', 'approve from notifications'), notices, el('div', 'row notices', button('', 'open System Settings', () => void bridge.notificationSettings())))
   element.setAttribute('aria-label', 'Settings')
-  return element
+  return { element, check }
 }

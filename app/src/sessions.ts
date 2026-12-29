@@ -11,7 +11,7 @@ export interface Folder {
 const last = (dir: string, parts: number) => dir.split('/').filter(Boolean).slice(-parts).join('/') || dir
 
 /** Sessions by folder. What was used last comes first, for folders and inside them. */
-export function folders(sessions: Session[]): Folder[] {
+export function folders(sessions: Session[], home?: string): Folder[] {
   const by = new Map<string | null, Session[]>()
   for (const s of [...sessions].sort((a, b) => b.used - a.used)) by.set(s.dir, [...(by.get(s.dir) ?? []), s])
   const dirs = [...by.keys()].filter(d => d !== null)
@@ -21,7 +21,7 @@ export function folders(sessions: Session[]): Folder[] {
     while (parts < 20 && dirs.some(d => d !== dir && last(d, parts) === last(dir, parts))) parts++
     return last(dir, parts)
   }
-  return [...by].map(([dir, sessions]) => ({ dir, name: dir === null ? 'just chat' : name(dir), sessions }))
+  return [...by].map(([dir, sessions]) => ({ dir, name: dir === null ? 'just chat' : dir === home ? 'whole Mac' : name(dir), sessions }))
 }
 
 export type Dot = 'ask' | 'busy' | null

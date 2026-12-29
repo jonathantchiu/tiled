@@ -1,7 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import type { Theme } from './theme.ts'
-import type { Answer, Change, ChatEvent, Level, Listing, Memory, Opened, Preview, Session, Skill } from './types.ts'
+import type { Answer, Change, ChatEvent, Level, Listing, Memory, Mode, Notices, Opened, Preview, Session, Skill } from './types.ts'
 
 export interface Start {
   title: string
@@ -30,11 +30,16 @@ export interface Bridge {
   answer(session: string, id: string, answer: Answer): Promise<void>
   stop(session: string): Promise<void>
   setModel(session: string, model: string, level: Level): Promise<void>
+  /** What the chat may do without asking. Lasts until the app closes. */
+  setMode(session: string, mode: Mode): Promise<void>
+  notifications(): Promise<Notices>
+  /** Opens the page of System Settings about them. */
+  notificationSettings(): Promise<void>
   /** False when it was stopped before it began. */
   shorten(session: string): Promise<boolean>
   undoList(session: string): Promise<Change[]>
   undo(session: string, expected: Change[]): Promise<void>
-  /** Gives a chat a new folder. Returns the folder's real location. */
+  /** Gives a chat a new folder, and its tools if it had none. Returns the folder's real location. */
   relocate(session: string, dir: string): Promise<string>
   rename(session: string, title: string): Promise<void>
   /** Deletes a chat and its undo for good. */
@@ -60,6 +65,8 @@ export interface Bridge {
   memory(): Promise<Memory>
   onEvent(run: (session: string, event: ChatEvent) => void): void
   onTheme(run: (theme: Theme, error: string | null) => void): void
+  /** The person clicked a notification of this chat. */
+  onShow(run: (session: string) => void): void
 }
 
 export const app: Bridge = {
@@ -71,6 +78,9 @@ export const app: Bridge = {
   answer: (session, id, answer) => invoke('answer', { session, id, answer }),
   stop: session => invoke('stop', { session }),
   setModel: (session, model, level) => invoke('set_model', { session, model, level }),
+  setMode: (session, mode) => invoke('set_mode', { session, mode }),
+  notifications: () => invoke('notifications'),
+  notificationSettings: () => invoke('notification_settings'),
   shorten: session => invoke('shorten', { session }),
   undoList: session => invoke('undo_list', { session }),
   undo: (session, expected) => invoke('undo', { session, expected }),
@@ -97,4 +107,5 @@ export const app: Bridge = {
   memory: () => invoke('memory'),
   onEvent: run => void listen<[string, ChatEvent]>('chat', e => run(...e.payload)),
   onTheme: run => void listen<[Theme, string | null]>('theme', e => run(...e.payload)),
+  onShow: run => void listen<string>('show', e => run(e.payload)),
 }

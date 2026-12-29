@@ -1,7 +1,7 @@
 /** A stand-in for the app, to see every state of the page in a browser. Not part of the built app. */
 import type { Bridge } from './bridge.ts'
 import { MUSE, QWEN } from './models.ts'
-import type { Answer, Change, ChatEvent, Listing, Opened, Past, Preview, Problem, Session, Skill } from './types.ts'
+import type { Answer, Change, ChatEvent, Listing, Mode, Opened, Past, Preview, Problem, Session, Skill } from './types.ts'
 
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms))
 let tell: (session: string, e: ChatEvent) => void = () => {}
@@ -15,6 +15,7 @@ interface Chat extends Session {
   turn: number
   running: boolean
   undone: boolean
+  mode: Mode
   answered(a: Answer): void
 }
 
@@ -33,7 +34,7 @@ const patch = `--- src/auth.js
 
 const minutes = (m: number) => Date.now() - m * 60_000
 const make = (id: string, title: string, dir: string | null, used: number, model: string, past: Past[] = []): Chat => ({
-  id, title, dir, used, model, past, blocked: null, turn: 0, running: false, undone: false, answered: () => {},
+  id, title, dir, used, model, past, blocked: null, turn: 0, running: false, undone: false, mode: 'ask', answered: () => {},
 })
 const you = (text: string, skill?: string): Past => ({ type: 'you', text, ...(skill && { skill }) })
 const ai = (text: string): Past => ({ type: 'text', message: 'm' + ++n, text })
@@ -65,6 +66,7 @@ async function script(chat: Chat, text: string) {
     for (const delta of words.match(/\s*\S+\s*/g) ?? []) await say({ type: 'text', message, delta }, 15)
   }
   const ask = async (e: Omit<Extract<ChatEvent, { type: 'ask' }>['ask'], 'id'>) => {
+    if (chat.mode === 'bypass') return { kind: 'allow' } satisfies Answer
     const id = 'p' + ++n
     const reply = new Promise<Answer>(r => (chat.answered = r))
     await say({ type: 'ask', ask: { id, ...e } })
@@ -193,6 +195,12 @@ export const fake: Bridge = {
     chat.running = false
   },
   setModel: async (session, model) => void (get(session).model = model),
+  async setMode(session, mode) {
+    get(session).mode = mode
+    tell(session, { type: 'mode', mode })
+  },
+  notifications: async () => 'brief',
+  notificationSettings: async () => console.log('notification settings'),
   async shorten(session) {
     const chat = get(session)
     const mine = ++chat.turn
@@ -264,4 +272,5 @@ export const fake: Bridge = {
   memory: async () => ({ freePercent: 34, swapUsedMb: 2100 }),
   onEvent: run => void (tell = run),
   onTheme: () => {},
+  onShow: () => {},
 }

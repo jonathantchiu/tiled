@@ -23,7 +23,7 @@ export function tooWide(path: string, home: string): boolean {
   return end(home).startsWith(end(tidyFolder(path, home)))
 }
 
-export const WIDE = 'This is your whole home folder, or more. The model could read everything in it without asking. A smaller folder is safer.'
+export const WIDE = 'The model can read almost everything in your home folder without asking, except hidden folders and Library. Undo does not work here. A smaller folder is safer.'
 
 export interface PatchLine {
   kind: 'old' | 'new' | 'same' | 'place'
