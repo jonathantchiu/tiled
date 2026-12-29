@@ -1,8 +1,9 @@
 import type { Bridge } from './bridge.ts'
-import { button, el } from './dom.ts'
+import { button, el, paneHeader } from './dom.ts'
 import { draw, type Actions } from './entries.ts'
 import { closeMenus, menu, modelPicker, type Choice } from './menus.ts'
 import { modelOf, MUSE, QWEN } from './models.ts'
+import { skillPicker } from './slash.ts'
 import { answerKey, empty, explain, problemOf, reduce, reopened, type ChatState, type Entry, type PageEvent } from './state.ts'
 import { clock, WIDE } from './text.ts'
 import type { Opened } from './types.ts'
@@ -22,6 +23,7 @@ export interface Frame {
   sent(session: string): void
   /** The chat got a new folder. */
   moved(session: string, dir: string): void
+  close(pane: HTMLElement): void
 }
 export interface About extends Choice {
   title: string
@@ -36,13 +38,17 @@ export interface Pane {
   /** Call when the pane is on the page, and before it leaves. */
   shown(): void
   hidden(): void
+  /** Whether this is the pane that gets the keys. */
+  activate(on: boolean): void
+  focus(): void
+  rename(title: string): void
   key(e: KeyboardEvent): void
   tick(): void
   /** What is typed but not sent. */
   draft(): string
   /** The session of a new chat exists now. */
   begin(session: string, dir: string | null): void
-  deliver(text: string): Promise<void>
+  deliver(text: string, skill: string | null): Promise<void>
   /** Shows a saved chat, as soon as `open` has it. */
   load(session: string): Promise<void>
 }
@@ -58,6 +64,9 @@ export function chatPane(about: About, frame: Frame): Pane {
   let changing = false
   let blocked: Opened['blocked'] = null
   let visible = false
+  let active = false
+  /** The model was already asked for since the last message. */
+  let prepared = false
   /** Where the log was scrolled to when the pane was left. null is the end. */
   let place: number | null = null
   /** The person stopped a new chat before its session existed. */
@@ -85,6 +94,8 @@ export function chatPane(about: About, frame: Frame): Pane {
   stop.setAttribute('aria-label', 'Stop')
   stop.title = 'Stop'
   const form = el('form', '', mark, stop, box)
+  const skills = skillPicker(form, box, bridge, say)
+  box.before(skills.chip)
   const grow = () => {
     if (!visible) return
     box.style.height = 'auto'
@@ -94,32 +105,40 @@ export function chatPane(about: About, frame: Frame): Pane {
     box.value = text
     grow()
   }
-  box.oninput = grow
+  box.oninput = () => {
+    grow()
+    skills.typed()
+    if (prepared || state.busy || !session || !box.value) return
+    prepared = true
+    void bridge.prepare(model.id).catch(() => {})
+  }
   box.onkeydown = e => {
+    if (skills.key(e)) return
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return
     e.preventDefault()
     send(false)
   }
   form.onsubmit = e => e.preventDefault()
   function send(anyway: boolean) {
-    const text = box.value
-    if (!text.trim()) return
+    const [text, skill] = [box.value, skills.skill()]
+    if (!text.trim() && !skill) return
     if (opening) return say('This chat is still opening.')
     if (blocked) return say('Choose the folder of this chat first.')
     if (!session) return say('This chat could not be opened.')
     if (state.busy) return say(WAIT)
     if (changing) return say('The model is still being changed. Try again in a moment.')
     setBox('')
-    dispatch({ type: 'sent', text })
+    skills.set(null)
+    prepared = false
+    dispatch({ type: 'sent', text, ...(skill && { skill }) })
     log.scrollTop = log.scrollHeight
-    void deliver(text, anyway)
+    void deliver(text, skill, anyway)
   }
 
   /* ---- header and footer ---- */
   const name = el('b')
   const where = el('span')
-  const header = el('header', '', name, where)
-  header.setAttribute('data-tauri-drag-region', '')
+  const header = paneHeader(() => frame.close(element), name, where)
 
   const ring = el('span', 'ring')
   const used = el('span')
@@ -134,7 +153,7 @@ export function chatPane(about: About, frame: Frame): Pane {
   const element = el('main', 'tile chat', header, log, jump, trouble, form, foot)
 
   function label() {
-    name.textContent = name.title = title
+    name.textContent = title
     where.textContent = dir ? frame.short(dir) : 'just chat'
     element.setAttribute('aria-label', title)
     picker.show()
@@ -155,6 +174,7 @@ export function chatPane(about: About, frame: Frame): Pane {
       changing = false
     }
     ;({ model, level } = to)
+    prepared = false
     picker.show()
     return true
   }
@@ -188,7 +208,7 @@ export function chatPane(about: About, frame: Frame): Pane {
     answer: async (id, answer) => {
       try {
         await bridge.answer(session!, id, answer)
-        if (visible && document.activeElement === document.body) box.focus({ preventScroll: true })
+        if (active && document.activeElement === document.body) box.focus({ preventScroll: true })
         return null
       } catch (e) {
         return words(e).text
@@ -243,19 +263,20 @@ export function chatPane(about: About, frame: Frame): Pane {
       dispatch({ type: 'relocated', dir })
       label()
       frame.moved(session, dir)
-      if (visible) box.focus({ preventScroll: true })
+      if (active) box.focus({ preventScroll: true })
     }
     showTrouble(`${what} You can still read this chat.`, button('', 'choose its new folder', () => void pick()))
   }
 
-  async function deliver(text: string, anyway = false) {
+  async function deliver(text: string, skill: string | null, anyway = false) {
     trouble.hidden = true
     const back = () => {
       dispatch({ type: 'unsent' })
       setBox(box.value.trim() ? `${text}\n${box.value}` : text)
+      if (!skills.skill()) skills.set(skill)
     }
     try {
-      if (stopping || !(await bridge.send(session!, text, anyway))) back()
+      if (stopping || !(await bridge.send(session!, text, skill, anyway))) back()
       else frame.sent(session!)
     } catch (e) {
       back()
@@ -347,7 +368,7 @@ export function chatPane(about: About, frame: Frame): Pane {
     log.classList.toggle('working', !!busy)
     stop.hidden = !busy
     mark.hidden = !!busy
-    box.placeholder = first ? 'press y or n, or use the buttons' : busy ? 'write the next message' : 'ask'
+    box.placeholder = first ? 'press y or n, or use the buttons' : busy ? 'write the next message' : 'ask, or / for skills'
     const c = state.context
     context.hidden = !c
     if (c) {
@@ -432,9 +453,17 @@ export function chatPane(about: About, frame: Frame): Pane {
       log.scrollTop = place ?? log.scrollHeight
       showJump()
       grow()
+    },
+    activate(on) {
       // A key that was meant for the chat before must not answer a request here.
-      current.since = Date.now()
-      box.focus({ preventScroll: true })
+      if (on && !active) current.since = Date.now()
+      active = on
+      element.classList.toggle('on', on)
+    },
+    focus: () => box.focus({ preventScroll: true }),
+    rename(next) {
+      title = next
+      label()
     },
     hidden() {
       place = log.scrollHeight - log.scrollTop - log.clientHeight < 60 ? null : log.scrollTop

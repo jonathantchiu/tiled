@@ -110,7 +110,7 @@ function undoBox(e: Extract<Entry, { kind: 'undo' }>, does: Actions): HTMLElemen
 export function draw(e: Entry, does: Actions): HTMLElement {
   switch (e.kind) {
     case 'you':
-      return el('div', 'm', el('span', 'who you', 'you'), el('p', '', e.text))
+      return el('div', 'm', el('span', 'who you', 'you', !!e.skill && el('span', 'tag', '/' + e.skill)), !!e.text && el('p', '', e.text))
     case 'text':
       return el('div', 'm', el('span', 'who ai', does.model()), ...rich(e.text, does.openLink))
     case 'thinking': {

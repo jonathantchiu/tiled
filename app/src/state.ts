@@ -2,7 +2,7 @@ import { modelOf } from './models.ts'
 import type { Ask, Change, ChatEvent, Opened, Past, Problem } from './types.ts'
 
 export type Entry =
-  | { kind: 'you'; text: string }
+  | { kind: 'you'; text: string; skill?: string }
   | { kind: 'text'; message: string; text: string }
   | { kind: 'thinking'; text: string; since: number; seconds: number | null }
   | { kind: 'tool'; id: string; label: string; output: string | null; ok: boolean | null }
@@ -30,7 +30,7 @@ export interface ChatState {
 /** Things the person does, next to what the chat core reports. */
 export type PageEvent =
   | ChatEvent
-  | { type: 'sent'; text: string }
+  | { type: 'sent'; text: string; skill?: string }
   | { type: 'unsent' }
   | { type: 'shortening' }
   | { type: 'undoList'; changes: Change[] }
@@ -60,12 +60,20 @@ const SHORTENED = note('Older messages were shortened to a summary.')
 const STOPPED = note('Stopped.')
 const DENIED = note('Denied. Send a message to continue.')
 
+const NONE: Change[] = []
+
+/** What the last reply with changes did to the files, unless it was undone. */
+export function changed(state: ChatState): Change[] {
+  const undo = state.entries.findLast(e => e.kind === 'undo')
+  return undo?.kind === 'undo' && !undo.undone && undo.stage !== 'old' ? undo.changes : NONE
+}
+
 /** What a reopened chat shows. */
 export function fromPast(past: Past[], dir: string | null): Entry[] {
   return past.map((p): Entry => {
     switch (p.type) {
       case 'you':
-        return { kind: 'you', text: p.text }
+        return { kind: 'you', text: p.text, ...(p.skill && { skill: p.skill }) }
       case 'thinking':
         return { kind: 'thinking', text: p.text, since: 0, seconds: p.seconds }
       case 'text':
@@ -105,7 +113,7 @@ export function reduce(state: ChatState, event: PageEvent, now: number): ChatSta
 
   switch (event.type) {
     case 'sent':
-      return { ...state, noUndo: null, busy: busy('loading'), entries: [...closed(), { kind: 'you', text: event.text }] }
+      return { ...state, noUndo: null, busy: busy('loading'), entries: [...closed(), { kind: 'you', text: event.text, ...(event.skill && { skill: event.skill }) }] }
     case 'unsent':
       return { ...state, busy: null, entries: last?.kind === 'you' ? state.entries.slice(0, -1) : state.entries }
     case 'reading':

@@ -4,18 +4,20 @@ import type { Level } from './types.ts'
 
 export function closeMenus(): void {
   document.querySelectorAll('.pop').forEach(p => p.remove())
-  document.querySelectorAll('.pick[aria-expanded=true]').forEach(b => b.setAttribute('aria-expanded', 'false'))
+  document.querySelectorAll('[data-menu][aria-expanded=true]').forEach(b => b.setAttribute('aria-expanded', 'false'))
 }
 
 /** Opens a menu that belongs to the button `from`, or closes it when it was open. */
-export function menu(host: HTMLElement, from: HTMLElement, side: string, ...content: HTMLElement[]): void {
+export function menu(host: HTMLElement, from: HTMLElement, side: string, ...content: HTMLElement[]): HTMLElement | null {
   const wasOpen = from.getAttribute('aria-expanded') === 'true'
   closeMenus()
-  if (wasOpen) return
+  if (wasOpen) return null
   const p = el('div', 'pop ' + side, ...content)
   host.append(p)
+  from.dataset.menu = ''
   from.setAttribute('aria-expanded', 'true')
   p.querySelector('button')?.focus({ preventScroll: true })
+  return p
 }
 
 export interface Choice {

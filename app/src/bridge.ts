@@ -1,7 +1,7 @@
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import type { Theme } from './theme.ts'
-import type { Answer, Change, ChatEvent, Level, Memory, Opened, Session } from './types.ts'
+import type { Answer, Change, ChatEvent, Level, Listing, Memory, Opened, Preview, Session, Skill } from './types.ts'
 
 export interface Start {
   title: string
@@ -26,7 +26,7 @@ export interface Bridge {
   /** Goes on with a saved chat. Every other method works only for chats that were started or opened. */
   open(session: string): Promise<Opened>
   /** Loads the model if needed. False when it was stopped before the message went out. */
-  send(session: string, text: string, anyway: boolean): Promise<boolean>
+  send(session: string, text: string, skill: string | null, anyway: boolean): Promise<boolean>
   answer(session: string, id: string, answer: Answer): Promise<void>
   stop(session: string): Promise<void>
   setModel(session: string, model: string, level: Level): Promise<void>
@@ -36,6 +36,25 @@ export interface Bridge {
   undo(session: string, expected: Change[]): Promise<void>
   /** Gives a chat a new folder. Returns the folder's real location. */
   relocate(session: string, dir: string): Promise<string>
+  rename(session: string, title: string): Promise<void>
+  /** Deletes a chat and its undo for good. */
+  remove(session: string): Promise<void>
+  /** Loads a model ahead of the first message, if nothing else needs one. */
+  prepare(model: string): Promise<void>
+  skills(): Promise<Skill[]>
+  saveTheme(theme: Theme): Promise<void>
+  /** Paths are relative to the folder. */
+  listFiles(dir: string, path: string): Promise<Listing>
+  previewFile(dir: string, path: string): Promise<Preview>
+  picture(dir: string, path: string): Promise<ArrayBuffer>
+  /** False when the file was only shown in Finder, because opening would run it. */
+  openFile(dir: string, path: string): Promise<boolean>
+  /** Starts the person's shell. `out` gets null when it has ended. */
+  openTerminal(dir: string | null, columns: number, rows: number, out: (data: ArrayBuffer | null) => void): Promise<number>
+  typeInTerminal(terminal: number, text: string): Promise<void>
+  /** The terminal waits when too much is not drawn yet. */
+  terminalDrawn(terminal: number, bytes: number): Promise<void>
+  resizeTerminal(terminal: number, columns: number, rows: number): Promise<void>
   pickFolder(): Promise<string | null>
   openLink(url: string): Promise<void>
   memory(): Promise<Memory>
@@ -48,7 +67,7 @@ export const app: Bridge = {
   sessions: () => invoke('sessions'),
   start: s => invoke('start', { start: s }),
   open: session => invoke('open', { session }),
-  send: (session, text, anyway) => invoke('send', { session, text, anyway }),
+  send: (session, text, skill, anyway) => invoke('send', { session, text, skill, anyway }),
   answer: (session, id, answer) => invoke('answer', { session, id, answer }),
   stop: session => invoke('stop', { session }),
   setModel: (session, model, level) => invoke('set_model', { session, model, level }),
@@ -56,6 +75,23 @@ export const app: Bridge = {
   undoList: session => invoke('undo_list', { session }),
   undo: (session, expected) => invoke('undo', { session, expected }),
   relocate: (session, dir) => invoke('relocate', { session, dir }),
+  rename: (session, title) => invoke('rename', { session, title }),
+  remove: session => invoke('delete', { session }),
+  prepare: model => invoke('prepare', { model }),
+  skills: () => invoke('skills'),
+  saveTheme: theme => invoke('save_theme', { theme }),
+  listFiles: (dir, path) => invoke('list_files', { dir, path }),
+  previewFile: (dir, path) => invoke('preview_file', { dir, path }),
+  picture: (dir, path) => invoke('picture', { dir, path }),
+  openFile: (dir, path) => invoke('open_file', { dir, path }),
+  openTerminal(dir, columns, rows, run) {
+    const out = new Channel<ArrayBuffer | null>()
+    out.onmessage = run
+    return invoke('open_terminal', { dir, columns, rows, out })
+  },
+  typeInTerminal: (terminal, text) => invoke('type_in_terminal', { terminal, text }),
+  terminalDrawn: (terminal, bytes) => invoke('terminal_drawn', { terminal, bytes }),
+  resizeTerminal: (terminal, columns, rows) => invoke('resize_terminal', { terminal, columns, rows }),
   pickFolder: () => invoke('pick_folder'),
   openLink: url => invoke('open_link', { url }),
   memory: () => invoke('memory'),

@@ -17,6 +17,17 @@ export function button(name: string, text: Child, run: () => void): HTMLButtonEl
   return b
 }
 
+/** The top of a chat. It can be dragged, so it is a place of its own for the keyboard too. */
+export function paneHeader(close: () => void, ...content: Child[]): HTMLElement {
+  const shut = button('close', '×', close)
+  shut.setAttribute('aria-label', 'Close')
+  shut.title = '⌘W'
+  const header = el('header', '', ...content, shut)
+  header.tabIndex = 0
+  header.title = 'Drag to move, double-click to minimize'
+  return header
+}
+
 /** Model output as page elements. Links open only through `open`. */
 export function rich(text: string, open: (url: string) => void): HTMLElement[] {
   const build = (p: Piece): HTMLElement => {

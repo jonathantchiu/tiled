@@ -1,8 +1,9 @@
 import type { Bridge } from './bridge.ts'
-import { button, el } from './dom.ts'
+import { button, el, paneHeader } from './dom.ts'
 import { modelPicker, type Choice } from './menus.ts'
 import { MUSE, QWEN } from './models.ts'
 import { folders } from './sessions.ts'
+import { skillPicker } from './slash.ts'
 import { tidyFolder, tooWide, WIDE } from './text.ts'
 import type { Session } from './types.ts'
 
@@ -11,17 +12,23 @@ const MOST = 4
 
 export interface StartPage {
   element: HTMLElement
-  shown(): void
+  focus(): void
+  /** Nothing is typed yet. */
+  isEmpty(): boolean
   choose(dir: string | null): void
   /** Puts back a message that could not be sent, and says why. */
-  failed(text: string, why: string): void
+  failed(text: string, skill: string | null, why: string): void
   /** Remembers a folder that was really used. */
   used(dir: string): void
   sessions(list: Session[]): void
 }
 
 /** The page for a new session. There is one, so what was typed stays. */
-export function startPage(bridge: Bridge, home: string, short: (dir: string) => string, begin: (text: string, dir: string | null, choice: Choice) => void): StartPage {
+export function startPage(bridge: Bridge, home: string, short: (dir: string) => string, does: {
+  begin(text: string, skill: string | null, dir: string | null, choice: Choice): void
+  close(page: HTMLElement): void
+  say(text: string): void
+}): StartPage {
   const base = (dir: string) => dir.split('/').pop() || dir
   let recent: string[] = []
   try {
@@ -85,46 +92,64 @@ export function startPage(bridge: Bridge, home: string, short: (dir: string) => 
     }))
 
   const text = el('textarea')
-  text.placeholder = 'What do you want to do?'
+  text.placeholder = 'What do you want to do? Type / for skills.'
   text.setAttribute('aria-label', 'First message')
   const go = button('go', 'start', send)
   const error = el('p', 'warn')
+  const foot = el('div', 'foot')
+  const box = el('div', 'box', text, foot)
+  const skills = skillPicker(box, text, bridge, does.say)
+  text.before(skills.chip)
   error.setAttribute('role', 'alert')
   error.hidden = true
+  const ready = () => (go.disabled = !text.value.trim() && !skills.skill())
   function put(value: string, problem = '') {
     text.value = value
-    go.disabled = !value.trim()
+    ready()
     error.textContent = problem
     error.hidden = !problem
   }
   function send() {
-    const first = text.value
-    if (!first.trim()) return
+    const [first, skill] = [text.value, skills.skill()]
+    if (!first.trim() && !skill) return
+    skills.set(null)
     put('')
-    begin(first, folder, choice)
+    prepared = false
+    does.begin(first, skill, folder, choice)
   }
-  text.oninput = () => (go.disabled = !text.value.trim())
+  let prepared = false
+  text.oninput = () => {
+    ready()
+    skills.typed()
+    if (prepared || !text.value) return
+    prepared = true
+    void bridge.prepare(choice.model.id).catch(() => {})
+  }
   text.onkeydown = e => {
+    if (skills.key(e)) return ready()
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return
     e.preventDefault()
     send()
   }
-  const foot = el('div', 'foot')
   const picker = modelPicker(foot, () => choice, c => {
-    ;[choice, chosen] = [c, true]
+    ;[choice, chosen, prepared] = [c, true, false]
     picker.show()
   })
   foot.append(picker.element, go)
   put('')
   draw()
-  const element = el('main', 'tile chat', el('div', 'start', el('div', '', el('h3', '', 'Which folder should this work in?'), list, more, typed, wide, el('div', 'box', text, foot), error)))
+  const element = el('main', 'tile chat starting', paneHeader(() => does.close(element), el('b', '', 'new session')), el('div', 'start', el('div', '', el('h3', '', 'Which folder should this work in?'), list, more, typed, wide, box, error)))
   element.setAttribute('aria-label', 'New session')
 
   return {
     element,
-    shown: () => text.focus({ preventScroll: true }),
+    focus: () => text.focus({ preventScroll: true }),
+    isEmpty: () => !text.value.trim() && !skills.skill(),
     choose,
-    failed: (first, why) => put(text.value.trim() ? `${first}\n${text.value}` : first, why),
+    failed(first, skill, why) {
+      if (!skills.skill()) skills.set(skill)
+      put(text.value.trim() ? `${first}\n${text.value}` : first, why)
+    },
     used(dir) {
       recent = [dir, ...recent.filter(d => d !== dir)].slice(0, MOST)
       // Not the choice on the page: the person may already be choosing for the next session.

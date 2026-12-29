@@ -48,7 +48,7 @@ export interface Session {
 }
 /** One thing that happened in a saved chat. Matches Past in history.rs. */
 export type Past =
-  | { type: 'you'; text: string }
+  | { type: 'you'; text: string; skill?: string }
   | { type: 'thinking'; text: string; seconds: number }
   | { type: 'text'; message: string; text: string }
   | { type: 'tool'; id: string; name: string; input: Record<string, unknown>; ok: boolean; output: string }
@@ -83,3 +83,15 @@ export type Problem =
   | { kind: 'otherModel'; info: { session: string; model: string } }
   | { kind: 'noFolder' }
   | { kind: 'failed'; info: string }
+
+export interface Skill {
+  name: string
+  about: string
+  tokens: number
+}
+export interface Listing {
+  items: { name: string; folder: boolean }[]
+  /** How many were left out. */
+  more: number
+}
+export type Preview = { kind: 'text'; text: string; cut: boolean } | { kind: 'image' } | { kind: 'other'; bytes: number }

@@ -1,7 +1,7 @@
 /** A stand-in for the app, to see every state of the page in a browser. Not part of the built app. */
 import type { Bridge } from './bridge.ts'
 import { MUSE, QWEN } from './models.ts'
-import type { Answer, Change, ChatEvent, Opened, Past, Problem, Session } from './types.ts'
+import type { Answer, Change, ChatEvent, Listing, Opened, Past, Preview, Problem, Session, Skill } from './types.ts'
 
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms))
 let tell: (session: string, e: ChatEvent) => void = () => {}
@@ -35,7 +35,7 @@ const minutes = (m: number) => Date.now() - m * 60_000
 const make = (id: string, title: string, dir: string | null, used: number, model: string, past: Past[] = []): Chat => ({
   id, title, dir, used, model, past, blocked: null, turn: 0, running: false, undone: false, answered: () => {},
 })
-const you = (text: string): Past => ({ type: 'you', text })
+const you = (text: string, skill?: string): Past => ({ type: 'you', text, ...(skill && { skill }) })
 const ai = (text: string): Past => ({ type: 'text', message: 'm' + ++n, text })
 const all: Chat[] = [
   make('ses_login', 'fix login bug', '/Users/me/code/site', minutes(1), MUSE.id, [
@@ -44,7 +44,7 @@ const all: Chat[] = [
     { type: 'tool', id: 't1', name: 'grep', input: { pattern: 'expires', path: '/Users/me/code/site/src' }, ok: true, output: 'src/auth.js:41:  return { user, expires: 60 }' },
     ai('The session ends after 60 seconds.'), { type: 'undo', changes, undone: false },
   ]),
-  make('ses_sort', 'sort downloads', '/Users/me/Downloads', minutes(3), MUSE.id, [you('Sort my Downloads folder by type.'), ai('Found 96 images, 71 PDFs and 47 other files.'), { type: 'stopped' }]),
+  make('ses_sort', 'sort downloads', '/Users/me/Downloads', minutes(3), MUSE.id, [you('Sort my Downloads folder by type.', 'tidy-files'), ai('Found 96 images, 71 PDFs and 47 other files.'), { type: 'stopped' }]),
   make('ses_dark', 'add a dark mode to every page of the site, and also to ' + 'the very long '.repeat(11) + 'help page', '/Users/me/code/site', minutes(90), QWEN.id, [you('Add a dark mode.'), { type: 'cutOff' }]),
   make('ses_notes', 'summarize notes', '/Users/me/notes', minutes(200), MUSE.id, Array.from({ length: 60 }, (_, i) => (i % 2 ? ai(`Answer ${i}`) : you(`Question ${i}`)))),
   make('ses_gone', 'old invoices', '/Users/me/old/site', minutes(5000), QWEN.id, [you('Add up the invoices.'), ai('They add up to 1,204.50.'), { type: 'undo', changes, undone: false }]),
@@ -117,6 +117,18 @@ async function script(chat: Chat, text: string) {
   }
 }
 
+const about = 'Use when the person asks for this kind of work. It explains the steps, the files to look at first and how to check the result.'
+const skills: Skill[] = ['ai-check', 'aws-iam', 'canvas-design', 'code-auditor', 'docx', 'frontend-design', 'grill-me', 'humanizer', 'qa', 'tdd', 'tidy-files', 'write-a-prd']
+  .map((name, i) => ({ name, about: `${name} skill. ${about}`, tokens: 400 + i * 700 }))
+
+/** Folders end with a slash. */
+const tree: Record<string, string> = {
+  '.env': 'KEY=x', 'README.md': '# Site\n\nA small site.\n', 'logo.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80"><circle cx="40" cy="40" r="36" fill="tomato"/></svg>',
+  'src/auth.js': 'export function session(user) {\n  return { user, expires: 60 * 60 }\n}\n', 'src/session.js': 'x'.repeat(300), 'src/data.bin': '\0', 'src/deep/er/note.txt': 'deep', 'run.command': 'echo hi', 'empty/': '',
+}
+const terminals = new Map<number, { out: (data: ArrayBuffer | null) => void; line: string; dir: string }>()
+const print = (t: number, text: string) => terminals.get(t)?.out(new TextEncoder().encode(text).buffer as ArrayBuffer)
+
 let loaded = ''
 const problem = (p: Problem): never => {
   throw p
@@ -149,7 +161,8 @@ export const fake: Bridge = {
     if (session === 'ses_sort') setTimeout(() => void script(chat, 'fix'), 300)
     return { dir: chat.dir, model: chat.model, level: 'high', title: chat.title, past: chat.past, context: 9000, limit: 65_536, blocked: chat.blocked }
   },
-  async send(session, text, anyway) {
+  async send(session, text, skill, anyway) {
+    console.log('send', text, skill)
     const chat = get(session)
     const other = all.find(c => c.running && c.model !== chat.model)
     if (other) problem({ kind: 'otherModel', info: { session: other.id, model: other.model } })
@@ -195,6 +208,57 @@ export const fake: Bridge = {
     Object.assign(get(session), { dir, blocked: null })
     return dir
   },
+  rename: async (session, title) => void (get(session).title = title),
+  async remove(session) {
+    const chat = get(session)
+    if (chat.running) problem({ kind: 'failed', info: 'This chat is still working. Stop it first.' })
+    all.splice(all.indexOf(chat), 1)
+  },
+  prepare: async model => console.log('prepare', model),
+  async skills() {
+    await wait(30)
+    return skills
+  },
+  saveTheme: async theme => console.log('theme', JSON.stringify(theme)),
+  async listFiles(dir, path): Promise<Listing> {
+    await wait(20)
+    if (dir.includes('old')) problem({ kind: 'failed', info: 'No such file or directory (os error 2)' })
+    const inside = Object.keys(tree).filter(f => f.startsWith(path ? path + '/' : '')).map(f => f.slice(path ? path.length + 1 : 0)).filter(Boolean)
+    const items = [...new Set(inside.map(f => f.split('/')[0]!))].map(name => ({ name, folder: inside.some(f => f.startsWith(name + '/')) }))
+    if (dir.includes('Downloads')) items.push(...Array.from({ length: 900 }, (_, i) => ({ name: `image ${i}.png`, folder: false })))
+    return { items: items.sort((a, b) => Number(b.folder) - Number(a.folder) || a.name.localeCompare(b.name)), more: dir.includes('Downloads') ? 120 : 0 }
+  },
+  async previewFile(_, path): Promise<Preview> {
+    await wait(20)
+    const text = tree[path] ?? ''
+    if (/\.(svg|png)$/.test(path)) return { kind: 'image' }
+    return text.includes('\0') ? { kind: 'other', bytes: 48_213 } : { kind: 'text', text, cut: path.endsWith('session.js') }
+  },
+  picture: async (_, path) => new TextEncoder().encode(tree[path]).buffer as ArrayBuffer,
+  openFile: async (_, path) => !path.endsWith('.command'),
+  async openTerminal(dir, columns, rows, out) {
+    const t = ++n
+    terminals.set(t, { out, line: '', dir: dir ?? '~' })
+    setTimeout(() => print(t, `${columns} x ${rows}\r\n\x1b[32m${dir ?? '~'}\x1b[0m % `), 50)
+    return t
+  },
+  async typeInTerminal(id, text) {
+    const t = terminals.get(id)
+    if (!t) return
+    for (const c of text) {
+      if (c === '\r') {
+        if (t.line === 'exit') return t.out(null)
+        const colors = Array.from({ length: 16 }, (_, i) => `\x1b[${i < 8 ? 30 + i : 82 + i}mcolor${i}\x1b[0m `).join('')
+        print(id, `\r\n${t.line === 'colors' ? colors : t.line}\r\n\x1b[32m${t.dir}\x1b[0m % `)
+        t.line = ''
+      } else {
+        t.line += c
+        print(id, c)
+      }
+    }
+  },
+  terminalDrawn: async () => {},
+  resizeTerminal: async () => {},
   pickFolder: async () => (location.hash === '#wide' ? '/Users/me' : '/Users/me/code/site'),
   openLink: async url => console.log('open', url),
   memory: async () => ({ freePercent: 34, swapUsedMb: 2100 }),

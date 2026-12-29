@@ -4,7 +4,7 @@ import '@fontsource/sometype-mono/500.css'
 import './style.css'
 import { app } from './bridge.ts'
 import { NAME } from './name.ts'
-import { applyTheme, type Theme } from './theme.ts'
+import { applyTheme, type Look, type Theme } from './theme.ts'
 import { page } from './view.ts'
 import { wall } from './wall.ts'
 
@@ -14,14 +14,28 @@ const bridge = import.meta.env.DEV && !inApp ? (await import('./fake.ts')).fake 
 
 const themeError = document.createElement('div')
 themeError.className = 'theme-error'
-function show(theme: Theme, error: string | null) {
+const hello = await bridge.hello()
+let theme = hello.theme
+let previewing = false
+const listeners: ((theme: Theme) => void)[] = []
+function show(next: Theme, error: string | null) {
+  theme = next
   applyTheme(theme, document.documentElement.style)
   themeError.textContent = error ? `theme.json: ${error}` : ''
   themeError.hidden = !error
+  for (const run of listeners) run(theme)
 }
-const hello = await bridge.hello()
+const look: Look = {
+  now: () => theme,
+  preview(next) {
+    previewing = true
+    show(next, null)
+  },
+  release: () => void (previewing = false),
+  onChange: run => void listeners.push(run),
+}
 show(hello.theme, hello.themeError)
-bridge.onTheme(show)
+bridge.onTheme((next, error) => void (previewing || show(next, error)))
 document.body.prepend(wall())
 document.body.append(themeError)
-page(document.querySelector<HTMLElement>('#app')!, bridge, hello)
+page(document.querySelector<HTMLElement>('#app')!, bridge, hello, look)
