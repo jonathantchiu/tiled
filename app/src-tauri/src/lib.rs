@@ -4,10 +4,13 @@ pub mod ask;
 pub mod chat;
 pub mod chats;
 pub mod engine;
+pub mod files;
 pub mod history;
 pub mod models;
 pub mod policy;
 pub mod record;
+pub mod skills;
+pub mod terminal;
 pub mod theme;
 pub mod undo;
 
@@ -84,19 +87,32 @@ pub fn run() {
             app::pick_folder,
             app::open_link,
             app::memory,
+            app::prepare,
+            app::skills,
+            app::rename,
+            app::delete,
+            app::save_theme,
+            app::list_files,
+            app::preview_file,
+            app::picture,
+            app::open_file,
+            app::open_terminal,
+            app::type_in_terminal,
+            app::terminal_drawn,
+            app::resize_terminal,
         ])
         .setup(|app| {
             let home = app.path().home_dir()?;
             let name = app.config().product_name.clone().unwrap_or_default().to_lowercase();
             let path = home.join(".config").join(name).join("theme.json");
-            app.manage(CurrentTheme(Mutex::new(match theme::load(&path) {
+            app.manage(CurrentTheme { path: path.clone(), now: Mutex::new(match theme::load(&path) {
                 Ok(theme) => (theme, None),
                 Err(error) => (Theme::default(), Some(error)),
-            })));
+            }) });
             let handle = app.handle().clone();
             theme::watch(path, move |result| {
                 let state = handle.state::<CurrentTheme>();
-                let mut current = state.0.lock().unwrap();
+                let mut current = state.now.lock().unwrap();
                 match result {
                     Ok(theme) => *current = (theme, None),
                     Err(error) => current.1 = Some(error),

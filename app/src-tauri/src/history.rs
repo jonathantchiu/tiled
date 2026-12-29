@@ -2,6 +2,7 @@
 use crate::{
     chat::{error_of, output_of, text_of, used},
     record::Record,
+    skills,
     undo::Change,
 };
 use serde::Serialize;
@@ -11,7 +12,12 @@ use serde_json::Value;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Past {
-    You { text: String },
+    You {
+        text: String,
+        /// The skill that was added to the message.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skill: Option<String>,
+    },
     Thinking { text: String, seconds: u64 },
     Text { message: String, text: String },
     Tool { id: String, name: String, input: Value, ok: bool, output: String },
@@ -81,7 +87,8 @@ pub fn past(messages: &[Value], record: Option<&Record>) -> Vec<Past> {
                     out.push(offer);
                 }
                 (open, turn) = (true, text_of(m, "id"));
-                out.push(Past::You { text: without_note(m["text"].as_str().unwrap_or_default()).into() });
+                let (text, skill) = skills::split(without_note(m["text"].as_str().unwrap_or_default()));
+                out.push(Past::You { text: text.into(), skill: skill.map(str::to_string) });
             }
             "assistant" => {
                 open = true;
@@ -144,7 +151,7 @@ mod tests {
         json!({ "type": "text", "text": t })
     }
     fn you(t: &str) -> Past {
-        Past::You { text: t.into() }
+        Past::You { text: t.into(), skill: None }
     }
     fn said(m: &str, t: &str) -> Past {
         Past::Text { message: m.into(), text: t.into() }
@@ -229,5 +236,14 @@ mod tests {
         }
         let own = "see (Note: this). Read files again before relying on them.)";
         assert_eq!(without_note(own), own);
+    }
+
+    #[test]
+    fn a_skill_shows_as_its_name() {
+        let skill = "\n\n(Skill \"tidy\": follow these instructions for this request. Its files are in /x.)\n\nSort.\n\n(End of skill \"tidy\".)";
+        for after in ["", &note(&[Change::new("a.txt", ChangeKind::Changed)], true)] {
+            let messages = [user("u1", &format!("next{skill}{after}")), idle("succeeded")];
+            assert_eq!(past(&messages, None), [Past::You { text: "next".into(), skill: Some("tidy".into()) }]);
+        }
     }
 }

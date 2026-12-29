@@ -4,8 +4,12 @@ use crate::{
     chat::{self, Answer, Chat, ChatEvent, Level, Opened, Shared, Start},
     chats::Chats,
     engine::{Engine, Paths},
+    files::{self, Listing, Preview},
     models::{self, Memory, ModelError, Models},
-    theme::Theme,
+    record::{self, Record},
+    skills::{self, Skill},
+    terminal::Terminals,
+    theme::{self, Theme},
     undo::Change,
 };
 use serde::Serialize;
@@ -15,12 +19,18 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewWindow,
+    ipc::{Channel, InvokeResponseBody, Response},
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// The last theme that was valid, so a typing mistake never leaves the app unstyled.
-pub struct CurrentTheme(pub Mutex<(Theme, Option<String>)>);
+pub struct CurrentTheme {
+    pub path: PathBuf,
+    /// The last theme that was valid, so a typing mistake never leaves the app unstyled.
+    pub now: Mutex<(Theme, Option<String>)>,
+}
 
 /// None when the person stopped or left before the work was done.
 async fn unless_stopped<T>(stops: &mut watch::Receiver<u64>, work: impl Future<Output = T>) -> Option<T> {
@@ -37,6 +47,7 @@ pub struct App {
     models: Arc<Models>,
     engine: tokio::sync::Mutex<Option<Engine>>,
     chats: Chats,
+    terminals: Terminals,
     /// Chats are opened one at a time, so that none is opened twice.
     opening: tokio::sync::Mutex<()>,
 }
@@ -60,6 +71,7 @@ impl App {
             paths,
             engine: Default::default(),
             chats: Default::default(),
+            terminals: Default::default(),
             opening: Default::default(),
         }
     }
@@ -153,6 +165,7 @@ impl App {
 
     /// Stops the engine, unloads the model, and stops LM Studio's server if this app started it.
     async fn close(&self) {
+        self.terminals.close_all();
         self.leave_all().await;
         if let Some(engine) = self.engine.lock().await.take() {
             engine.stop().await;
@@ -173,7 +186,8 @@ pub struct Hello {
 #[tauri::command]
 pub async fn hello(app: State<'_, App>, current: State<'_, CurrentTheme>) -> Outcome<Hello> {
     app.leave_all().await;
-    let (theme, theme_error) = current.0.lock().unwrap().clone();
+    app.terminals.close_all();
+    let (theme, theme_error) = current.now.lock().unwrap().clone();
     Ok(Hello { theme, theme_error, home: app.paths.home.clone() })
 }
 
@@ -224,7 +238,11 @@ pub async fn open(handle: AppHandle, app: State<'_, App>, session: String) -> Ou
 
 /// Makes sure the chat's model is loaded, then sends. False when it was stopped first.
 #[tauri::command]
-pub async fn send(handle: AppHandle, app: State<'_, App>, session: String, text: String, anyway: bool) -> Outcome<bool> {
+pub async fn send(handle: AppHandle, app: State<'_, App>, session: String, text: String, skill: Option<String>, anyway: bool) -> Outcome<bool> {
+    let text = match skill {
+        Some(name) => skills::attach(&app.paths.home, &text, &name).map_err(failed)?,
+        None => text,
+    };
     let (chat, model, mut stops) = app.claim(&handle, &session, false).await?;
     let sent = match app.load(&mut stops, model, anyway).await {
         Ok(true) => chat.send(&text).await.map(|()| true).map_err(refused),
@@ -329,10 +347,108 @@ pub async fn memory() -> Memory {
     models::memory().await
 }
 
-/// Quits, but asks first while a chat is working.
+/// Loads a model while the person still types, so that the first reply comes sooner. A problem is reported when they send.
+#[tauri::command]
+pub async fn prepare(handle: AppHandle, model: String) {
+    let models = handle.state::<App>().models.clone();
+    let _ = models.load_if(&model, false, || handle.state::<App>().chats.nothing_works()).await;
+}
+
+#[tauri::command]
+pub async fn skills(app: State<'_, App>) -> Outcome<Vec<Skill>> {
+    Ok(skills::list(&app.paths.home))
+}
+
+#[tauri::command]
+pub async fn rename(app: State<'_, App>, session: String, title: String) -> Outcome<()> {
+    let title = title.trim();
+    if title.is_empty() || !record::is_session(&session) {
+        return Err(failed("A chat needs a name."));
+    }
+    app.api().await.map_err(failed)?.rename(&session, title).await.map_err(failed)
+}
+
+/// Deletes a chat for good, with its undo. The files in its folder stay.
+#[tauri::command]
+pub async fn delete(app: State<'_, App>, session: String) -> Outcome<()> {
+    if !record::is_session(&session) {
+        return Err(failed("This is not a session."));
+    }
+    let _one = app.opening.lock().await;
+    if app.chats.is_working(&session) {
+        return Err(failed("This chat is still working. Stop it first."));
+    }
+    app.api().await.map_err(failed)?.delete(&session).await.map_err(failed)?;
+    if let Some(chat) = app.chats.forget(&session) {
+        chat.leave();
+    }
+    Record::delete(&app.shared.data, &session);
+    Ok(())
+}
+
+/// The file's watcher then tells the page.
+#[tauri::command]
+pub async fn save_theme(current: State<'_, CurrentTheme>, theme: Theme) -> Outcome<()> {
+    let theme = theme::save(&current.path, theme).map_err(failed)?;
+    *current.now.lock().unwrap() = (theme, None);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_files(dir: PathBuf, path: String) -> Outcome<Listing> {
+    files::list(&dir, &path).map_err(failed)
+}
+
+#[tauri::command]
+pub async fn preview_file(dir: PathBuf, path: String) -> Outcome<Preview> {
+    files::preview(&dir, &path).map_err(failed)
+}
+
+#[tauri::command]
+pub async fn picture(dir: PathBuf, path: String) -> Outcome<Response> {
+    files::image(&dir, &path).map(Response::new).map_err(failed)
+}
+
+/// False when the file was only shown in Finder.
+#[tauri::command]
+pub async fn open_file(dir: PathBuf, path: String) -> Outcome<bool> {
+    files::open(&dir, &path).map_err(failed)
+}
+
+/// Starts the person's shell. Without a folder it starts in the home folder.
+#[tauri::command]
+pub async fn open_terminal(app: State<'_, App>, dir: Option<PathBuf>, columns: u16, rows: u16, out: Channel<InvokeResponseBody>) -> Outcome<u32> {
+    let shell = std::env::var_os("SHELL").filter(|s| Path::new(s).is_absolute()).unwrap_or_else(|| "/bin/zsh".into());
+    let print = move |bytes: Option<Vec<u8>>| {
+        let _ = out.send(bytes.map_or(InvokeResponseBody::Json("null".into()), InvokeResponseBody::Raw));
+    };
+    app.terminals.open(shell, dir.as_ref().unwrap_or(&app.paths.home), columns, rows, print).map_err(failed)
+}
+
+/// The page sends one at a time, so that nothing typed changes its order.
+#[tauri::command]
+pub async fn type_in_terminal(handle: AppHandle, terminal: u32, text: String) -> Outcome<()> {
+    // A program that does not read could block this for long.
+    let typing = tauri::async_runtime::spawn_blocking(move || handle.state::<App>().terminals.write(terminal, &text));
+    typing.await.map_err(failed)?.map_err(failed)
+}
+
+#[tauri::command]
+pub fn terminal_drawn(app: State<'_, App>, terminal: u32, bytes: usize) {
+    app.terminals.drawn(terminal, bytes);
+}
+
+#[tauri::command]
+pub fn resize_terminal(app: State<'_, App>, terminal: u32, columns: u16, rows: u16) {
+    app.terminals.resize(terminal, columns, rows);
+}
+
+/// Quits, but asks first while a chat or a program in a terminal is working.
 pub fn quit(handle: &AppHandle) {
     let handle = handle.clone();
-    let question = match handle.state::<App>().chats.working().len() {
+    let app = handle.state::<App>();
+    let question = match app.chats.working().len() {
+        0 if app.terminals.busy() > 0 => "A program is still running in the terminal. Quitting ends it.".to_string(),
         0 => return handle.exit(0),
         1 => "A chat is still working. Quitting stops it.".to_string(),
         n => format!("{n} chats are still working. Quitting stops them."),

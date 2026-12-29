@@ -309,7 +309,7 @@ async fn a_chat_goes_on_after_the_engine_restarts() {
     assert_eq!(w.follow(Answer::AllowEdits).await.outcome, Outcome::Done);
     let o = w.restart(false).await;
     assert_eq!((o.title.as_str(), o.dir.as_ref(), o.level, o.blocked), ("test", Some(&w.dir), Level::Low, None));
-    assert_eq!(o.past[0], Past::You { text: "Remember walnut".into() });
+    assert_eq!(o.past[0], Past::You { text: "Remember walnut".into(), skill: None });
     assert!(matches!(&o.past[1], Past::Tool { name, ok: true, .. } if name == "write"), "{:#?}", o.past);
     assert!(matches!(&o.past[2], Past::Text { text, .. } if text == "The word is walnut."), "{:#?}", o.past);
     assert!(matches!(&o.past[3..], [Past::Undo { undone: false, changes }] if changes[0].path == "a.txt"), "{:#?}", o.past);
@@ -398,4 +398,21 @@ async fn two_chats_work_at_once_without_mixing() {
     let t = w.follow(Answer::Allow).await;
     assert!(shown(&t.seen).contains("One is done.") && !shown(&t.seen).contains("two.txt"), "{:#?}", t.seen);
     assert!(w.dir.join("one.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_can_be_renamed_and_deleted() {
+    let mut w = world(false, vec![call("write", json!({ "path": "new.txt", "content": "x" })), say("done")]).await;
+    w.turn(Answer::Allow).await;
+    let session = w.chat.session().to_string();
+    w.api.rename(&session, "zwölf \u{1f600}").await.unwrap();
+    assert_eq!(w.api.sessions().await.unwrap()[0].title, "zwölf \u{1f600}");
+    assert_eq!(w.restart(false).await.title, "zwölf \u{1f600}");
+    let copies = || fs::read_dir(w.paths.data.join("undo")).map_or(0, |d| d.count());
+    assert_eq!(copies(), 1);
+    w.api.delete(&session).await.unwrap();
+    app_lib::record::Record::delete(&w.paths.data, &session);
+    assert!(w.api.sessions().await.unwrap().is_empty());
+    assert_eq!(copies(), 0);
+    assert_eq!(w.read("project/new.txt"), "x");
 }

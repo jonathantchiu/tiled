@@ -133,6 +133,15 @@ impl Api {
         self.call(Method::PATCH, &format!("/api/session/{session}"), Some(body), Some(QUICK)).await.map(drop)
     }
 
+    pub async fn rename(&self, session: &str, title: &str) -> Result<(), String> {
+        self.patch(session, json!({ "title": title })).await
+    }
+
+    /// Deletes a session and its messages for good.
+    pub async fn delete(&self, session: &str) -> Result<(), String> {
+        self.call(Method::DELETE, &format!("/api/session/{session}"), None, Some(QUICK)).await.map(drop)
+    }
+
     /// Takes every tool away from a session.
     pub async fn deny_all(&self, session: &str) -> Result<(), String> {
         self.patch(session, json!({ "permissions": nothing_allowed() })).await

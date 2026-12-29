@@ -75,6 +75,22 @@ pub fn load(path: &Path) -> Result<Theme, String> {
     read(path).map_err(|e| e.to_string())?
 }
 
+/// Writes a theme the person chose in the app. Whoever reads the file meanwhile sees the old or the new one, never half of it.
+pub fn save(path: &Path, theme: Theme) -> Result<Theme, String> {
+    let theme = theme.check()?;
+    let text = serde_json::to_string_pretty(&theme).map_err(|e| e.to_string())?;
+    // The file may be a shortcut to where the person keeps their settings.
+    let real = path.canonicalize().unwrap_or_else(|_| path.into());
+    let temporary = real.with_extension("json.new");
+    let write = || {
+        fs::create_dir_all(real.parent().unwrap_or(Path::new("/")))?;
+        fs::write(&temporary, text + "\n")?;
+        fs::rename(&temporary, &real)
+    };
+    write().map_err(|e: io::Error| format!("The theme could not be saved: {e}"))?;
+    Ok(theme)
+}
+
 /// The outer error means the file is unreadable, the inner one that its contents are wrong.
 fn read(path: &Path) -> io::Result<Result<Theme, String>> {
     let text = fs::read_to_string(path)?;
@@ -106,6 +122,21 @@ pub fn watch(path: PathBuf, on_change: impl Fn(Result<Theme, String>) + Send + '
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_theme_is_saved_where_a_shortcut_leads() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, real) = (temp.path().join("theme.json"), temp.path().join("dotfiles.json"));
+        fs::write(&real, "{ broken").unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let theme = Theme { gap: 12, ..Theme::default() };
+        assert_eq!(save(&path, theme.clone()), Ok(theme.clone()));
+        assert_eq!(load(&path), Ok(theme.clone()));
+        assert!(path.is_symlink() && fs::read_to_string(&real).unwrap().contains("12"));
+        assert!(save(&path, Theme { gap: 99, ..Theme::default() }).is_err());
+        assert_eq!(load(&path), Ok(theme));
+        assert!(save(&temp.path().join("new/theme.json"), Theme::default()).is_ok());
+    }
 
     #[test]
     fn missing_file_is_created_with_signal() {

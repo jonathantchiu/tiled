@@ -86,7 +86,15 @@ impl Models {
 
     /// Makes this the one loaded model. `anyway` skips the memory check.
     pub async fn load(&self, id: &str, anyway: bool) -> Result<(), ModelError> {
+        self.load_if(id, anyway, || true).await
+    }
+
+    /// The same, unless it is no longer `wanted` once it is this load's turn.
+    pub async fn load_if(&self, id: &str, anyway: bool, wanted: impl Fn() -> bool) -> Result<(), ModelError> {
         let _turn = self.turn.lock().await;
+        if !wanted() {
+            return Ok(());
+        }
         let loaded = self.entries("ps").await?;
         if !loaded.iter().any(|m| m.model_key == id && m.context_length == Some(CONTEXT)) {
             if !self.list().await?.iter().any(|m| m == id) {

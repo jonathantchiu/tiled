@@ -759,7 +759,7 @@ async fn a_reopened_chat_shows_what_was_said() {
     assert_eq!((o.blocked, o.context), (None, Some(10)));
     let change = Change::new("a.txt", ChangeKind::Changed);
     let said = |t: &str| Past::Text { message: "m1".into(), text: t.into() };
-    assert_eq!(o.past, [Past::You { text: "hi".into() }, said("done"), Past::Undo { changes: vec![change.clone()], undone: false }]);
+    assert_eq!(o.past, [Past::You { text: "hi".into(), skill: None }, said("done"), Past::Undo { changes: vec![change.clone()], undone: false }]);
 
     let list = s.chat.undo_list().await.unwrap();
     assert_eq!(list, [change]);
@@ -867,7 +867,7 @@ async fn long_history_is_complete() {
     let mut s = setup().await;
     let user = |n: usize| json!({ "type": "user", "id": format!("u{n}"), "text": n.to_string() });
     s.fake.state.lock().unwrap().messages = (0..450).rev().map(user).collect();
-    let texts: Vec<String> = s.reopen().await.past.into_iter().filter_map(|p| if let Past::You { text } = p { Some(text) } else { None }).collect();
+    let texts: Vec<String> = s.reopen().await.past.into_iter().filter_map(|p| if let Past::You { text, .. } = p { Some(text) } else { None }).collect();
     assert_eq!(texts, (0..450).map(|n| n.to_string()).collect::<Vec<_>>());
 }
 

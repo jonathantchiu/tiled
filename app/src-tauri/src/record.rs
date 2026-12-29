@@ -79,6 +79,15 @@ impl Record {
         }
     }
 
+    /// Forgets the undo of a deleted chat, with its copy. Files an undo moved away stay.
+    pub fn delete(data: &Path, session: &str) {
+        let saved = file(data, session).and_then(|f| fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Record>(&b).ok());
+        if let Some(record) = saved.filter(|r| r.point.copy.starts_with(data.join("undo"))) {
+            undo::discard(&record.point);
+        }
+        Record::forget(data, session);
+    }
+
     /// What an undo would change back right now. Leaves out files that this reply did not touch.
     pub fn list(&self) -> Result<Vec<Change>, String> {
         if !self.point.copy.is_dir() {

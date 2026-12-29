@@ -217,6 +217,17 @@ impl<T: Clone> Chats<T> {
         self.0.lock().unwrap().open.values().for_each(|open| open.stops.send_modify(|n| *n += 1));
     }
 
+    pub fn nothing_works(&self) -> bool {
+        self.working().is_empty()
+    }
+
+    /// Forgets one chat and returns it.
+    pub fn forget(&self, session: &str) -> Option<T> {
+        let mut inner = self.0.lock().unwrap();
+        inner.awake.forget(session);
+        inner.open.remove(session).map(|open| open.chat)
+    }
+
     /// Forgets every chat and returns them.
     pub fn clear(&self) -> Vec<T> {
         let mut inner = self.0.lock().unwrap();
@@ -356,5 +367,17 @@ mod tests {
         let (chats, _) = chats(&[MUSE]);
         chats.set_model("ses_0", QWEN.into());
         assert_eq!(chats.claim("ses_0", false), Ok(QWEN.into()));
+    }
+
+    #[test]
+    fn a_forgotten_chat_is_gone_and_no_longer_works() {
+        let (chats, numbers) = chats(&[MUSE, QWEN]);
+        chats.claim("ses_0", false).unwrap();
+        assert!(!chats.nothing_works());
+        assert_eq!(chats.forget("ses_0"), Some(0));
+        assert!(chats.nothing_works() && chats.get("ses_0").is_none());
+        assert!(!chats.follow("ses_0", numbers[0], &ChatEvent::Reading));
+        assert_eq!(chats.forget("ses_0"), None);
+        assert!(chats.claim("ses_1", false).is_ok());
     }
 }
