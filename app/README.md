@@ -17,6 +17,7 @@ It needs LM Studio with these two models downloaded:
 - After a reply that changed files, `undo` shows what will change back before it does anything. It covers the last reply that changed something, also after a restart. Only the files of that reply change back.
 - A command that takes longer than 2 minutes goes on in the background. The chat stays busy until it ends. Stopping, denying another request or quitting ends the command too.
 - Type `/` to use one of your skills. Keep typing to filter, then press Return. The skill's instructions go along with that one message.
+- Press the up arrow in the message box to get your earlier messages of this chat back, newest first. The down arrow goes the other way and ends at what you had typed.
 - The Mac does not fall asleep by itself while the model works. It can while a request waits for your answer, or when you close the lid.
 
 ## What a chat may do

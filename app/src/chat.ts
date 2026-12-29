@@ -3,6 +3,7 @@ import { button, el, paneHeader } from './dom.ts'
 import { draw, type Actions } from './entries.ts'
 import { accessPicker, closeMenus, menu, modelPicker, type Choice } from './menus.ts'
 import { modelOf, MUSE, QWEN } from './models.ts'
+import { recall } from './recall.ts'
 import { skillPicker } from './slash.ts'
 import { answerKey, empty, explain, problemOf, reduce, reopened, type ChatState, type Entry, type PageEvent } from './state.ts'
 import { clock, WIDE } from './text.ts'
@@ -106,15 +107,37 @@ export function chatPane(about: About, frame: Frame): Pane {
     box.value = text
     grow()
   }
+  const earlier = recall(() => state.entries.flatMap(e => (e.kind === 'you' ? [{ text: e.text, skill: e.skill ?? null }] : [])))
+  /** Up and down show earlier messages, unless the caret can still move within the text. */
+  function recalled(e: KeyboardEvent): boolean {
+    const by = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : null
+    if (!by || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.isComposing || box.selectionStart !== box.selectionEnd) return false
+    const now = { text: box.value, skill: skills.skill() }
+    const caret = box.selectionStart
+    const oneLine = box.scrollHeight < 2 * parseFloat(getComputedStyle(box).lineHeight)
+    if (!(oneLine || (by === -1 && caret === 0) || (caret === now.text.length && earlier.showing(now)))) return false
+    const next = earlier.step(now, by)
+    if (!next) return false
+    e.preventDefault()
+    skills.set(next.skill)
+    setBox(next.text)
+    box.setSelectionRange(next.text.length, next.text.length)
+    box.scrollTop = box.scrollHeight
+    prepare()
+    return true
+  }
   box.oninput = () => {
     grow()
     skills.typed()
+    prepare()
+  }
+  function prepare() {
     if (prepared || state.busy || !session || !box.value) return
     prepared = true
     void bridge.prepare(model.id).catch(() => {})
   }
   box.onkeydown = e => {
-    if (skills.key(e)) return
+    if (skills.key(e) || recalled(e)) return
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return
     e.preventDefault()
     send(false)
@@ -130,6 +153,7 @@ export function chatPane(about: About, frame: Frame): Pane {
     if (changing) return say('The model is still being changed. Try again in a moment.')
     setBox('')
     skills.set(null)
+    earlier.reset()
     prepared = false
     dispatch({ type: 'sent', text, ...(skill && { skill }) })
     log.scrollTop = log.scrollHeight
