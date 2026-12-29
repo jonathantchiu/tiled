@@ -368,7 +368,7 @@ export function chatPane(about: About, frame: Frame): Pane {
     log.classList.toggle('working', !!busy)
     stop.hidden = !busy
     mark.hidden = !!busy
-    box.placeholder = first ? 'press y or n, or use the buttons' : busy ? 'write the next message' : 'ask, or / for skills'
+    hint()
     const c = state.context
     context.hidden = !c
     if (c) {
@@ -378,6 +378,9 @@ export function chatPane(about: About, frame: Frame): Pane {
     tick()
     if (atEnd) log.scrollTop = log.scrollHeight
     showJump()
+  }
+  function hint() {
+    box.placeholder = firstAsk() ? (active ? 'press y or n, or use the buttons' : 'needs your answer') : state.busy ? 'write the next message' : 'ask, or / for skills'
   }
   function showJump() {
     const first = firstAsk()
@@ -459,6 +462,7 @@ export function chatPane(about: About, frame: Frame): Pane {
       if (on && !active) current.since = Date.now()
       active = on
       element.classList.toggle('on', on)
+      hint()
     },
     focus: () => box.focus({ preventScroll: true }),
     rename(next) {

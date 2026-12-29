@@ -239,11 +239,15 @@ pub async fn open(handle: AppHandle, app: State<'_, App>, session: String) -> Ou
 /// Makes sure the chat's model is loaded, then sends. False when it was stopped first.
 #[tauri::command]
 pub async fn send(handle: AppHandle, app: State<'_, App>, session: String, text: String, skill: Option<String>, anyway: bool) -> Outcome<bool> {
-    let text = match skill {
-        Some(name) => skills::attach(&app.paths.home, &text, &name).map_err(failed)?,
+    let (chat, model, mut stops) = app.claim(&handle, &session, false).await?;
+    let text = match skill.map(|name| skills::attach(&app.paths.home, &text, &name, chat.has_folder())) {
+        Some(Err(why)) => {
+            app.chats.release(&session);
+            return Err(failed(why));
+        }
+        Some(Ok(with_skill)) => with_skill,
         None => text,
     };
-    let (chat, model, mut stops) = app.claim(&handle, &session, false).await?;
     let sent = match app.load(&mut stops, model, anyway).await {
         Ok(true) => chat.send(&text).await.map(|()| true).map_err(refused),
         other => other,

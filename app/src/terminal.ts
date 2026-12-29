@@ -53,7 +53,7 @@ export function terminalPane(bridge: Bridge, theme: Theme): Terminals {
   const all = new Map<string | null, One>()
   let now: One | null = null
   let look = colors(theme)
-  const place = el('div', 'terminal')
+  const place = el('div', 'term') // 'terminal' is a class of the library's own
   const element = el('section', 'tile terminal-pane', el('h2', '', 'terminal'), place)
   element.setAttribute('aria-label', 'Terminal')
 

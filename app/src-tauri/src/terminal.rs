@@ -61,6 +61,13 @@ fn pair(columns: u16, rows: u16) -> io::Result<(File, File)> {
     }
 }
 
+/// Whether there is more to read within a moment.
+fn more_soon(file: &File) -> bool {
+    let mut wanted = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: plain system call on one valid entry.
+    unsafe { libc::poll(&mut wanted, 1, 2) == 1 && wanted.revents & libc::POLLIN != 0 }
+}
+
 impl Terminal {
     /// The program that gets what is typed. The shell itself when it only waits.
     fn front(&self) -> i32 {
@@ -119,7 +126,14 @@ impl Terminals {
         thread::spawn(move || {
             let _finished = finished; // dropped at the end, which the other thread notices
             let mut part = vec![0; 1 << 16];
-            while let Ok(n @ 1..) = reader.read(&mut part) {
+            while let Ok(mut n @ 1..) = reader.read(&mut part) {
+                // Programs print in small pieces. What follows at once goes along, because each message to the page costs time.
+                while n < part.len() && more_soon(&reader) {
+                    match reader.read(&mut part[n..]) {
+                        Ok(m @ 1..) => n += m,
+                        _ => break,
+                    }
+                }
                 if from.closing.load(SeqCst) {
                     continue;
                 }

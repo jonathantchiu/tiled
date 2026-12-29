@@ -124,6 +124,7 @@ pub struct Chat {
     commands: mpsc::UnboundedSender<Command>,
     api: Api,
     gone: Arc<AtomicBool>,
+    folder: bool,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, String>>;
@@ -205,7 +206,7 @@ impl Chat {
         let (net_in, net) = mpsc::unbounded_channel();
         let (ready, is_ready) = oneshot::channel();
         let listener = tokio::spawn(listen(task.api.clone(), net_in.clone()));
-        let chat = Chat { session: task.session.clone(), commands, api: task.api.clone(), gone: task.gone.clone() };
+        let chat = Chat { folder: task.folder, session: task.session.clone(), commands, api: task.api.clone(), gone: task.gone.clone() };
         let task = Task { net_in, ready: Some(ready), ..task };
         tokio::spawn(async move {
             task.run(inbox, net).await;
@@ -261,6 +262,11 @@ impl Chat {
     pub async fn undo(&self, expected: Vec<Change>) -> Result<(), String> {
         self.ask(|r| Command::Undo(expected, r)).await
     }
+    /// False for "just chat", where the model has no tools.
+    pub fn has_folder(&self) -> bool {
+        self.folder
+    }
+
     /// Goes on in another folder, given by its real location.
     pub async fn relocate(&self, dir: PathBuf) -> Result<(), String> {
         self.ask(|r| Command::Relocate(dir, r)).await

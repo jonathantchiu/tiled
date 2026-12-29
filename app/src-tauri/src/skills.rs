@@ -19,6 +19,8 @@ pub struct Skill {
 /// Larger ones would fill most of a chat.
 const MOST: usize = 120_000;
 
+const NO_TOOLS: &str = "They are complete below. You have no tools in this chat and cannot open files or run commands, so do the work directly in your reply.";
+
 /// Splits the settings at the top from the instructions.
 fn parts(text: &str) -> (&str, &str) {
     let text = text.trim_start_matches('\u{feff}');
@@ -81,13 +83,14 @@ fn end(name: &str) -> String {
     format!("\n\n(End of skill \"{name}\".)")
 }
 
-/// The message with a skill's instructions added at its end.
-pub fn attach(home: &Path, text: &str, name: &str) -> Result<String, String> {
+/// The message with a skill's instructions added at its end. Without `tools` the model must not look for the skill's files.
+pub fn attach(home: &Path, text: &str, name: &str, tools: bool) -> Result<String, String> {
     let (skill, body) = all(home).remove(name).ok_or_else(|| format!("The skill \"{name}\" is no longer there."))?;
     if body.len() > MOST {
         return Err(format!("The skill \"{name}\" is too long for these models."));
     }
-    Ok(format!("{text}{} Its files are in {}.)\n\n{body}{}", start(name), skill.folder.display(), end(name)))
+    let about = if tools { format!("Its files are in {}.", skill.folder.display()) } else { NO_TOOLS.into() };
+    Ok(format!("{text}{} {about})\n\n{body}{}", start(name), end(name)))
 }
 
 /// The message as the person wrote it, and the skill that was added.
@@ -138,18 +141,21 @@ mod tests {
     #[test]
     fn a_message_gets_the_instructions_and_gives_the_name_back() {
         let home = home(&[(".claude/skills/tidy", "---\ndescription: d\n---\nSort it.\n\n---\nThen (End of skill \"x\".) stop.")]);
-        let text = attach(home.path(), "my notes", "tidy").unwrap();
+        let text = attach(home.path(), "my notes", "tidy", true).unwrap();
         assert!(text.contains("Sort it.") && text.contains("Then (End") && !text.contains("description"), "{text}");
         assert!(text.contains(&home.path().join(".claude/skills/tidy").display().to_string()));
         assert_eq!(split(&text), ("my notes", Some("tidy")));
+        let text = attach(home.path(), "my notes", "tidy", false).unwrap();
+        assert!(text.contains("no tools") && !text.contains(".claude"), "{text}");
+        assert_eq!(split(&text), ("my notes", Some("tidy")));
         assert_eq!(split("plain"), ("plain", None));
         assert_eq!(split("ends (End of skill \"x\".)"), ("ends (End of skill \"x\".)", None));
-        assert!(attach(home.path(), "x", "../tidy").is_err());
+        assert!(attach(home.path(), "x", "../tidy", true).is_err());
     }
 
     #[test]
     fn a_skill_that_would_fill_the_chat_is_refused() {
         let home = home(&[(".claude/skills/huge", &"word ".repeat(30_000))]);
-        assert!(attach(home.path(), "x", "huge").unwrap_err().contains("too long"));
+        assert!(attach(home.path(), "x", "huge", true).unwrap_err().contains("too long"));
     }
 }
