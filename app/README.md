@@ -1,6 +1,6 @@
 # Tiled
 
-A Mac app for chatting with AI models that run on this Mac. A model can read files, edit files and run commands in a folder you choose. It asks before it changes or runs anything.
+A Mac app for chatting with AI models that run on this Mac. A model can read files, edit files and run commands in a folder you choose. It asks before it changes or runs anything, unless you turn that off for a chat.
 
 It needs LM Studio with these two models downloaded:
 
@@ -9,13 +9,35 @@ It needs LM Studio with these two models downloaded:
 
 ## Using it
 
-- Pick a folder, or "just chat", and write a message. The first message waits for the model to load.
+- Pick a folder, "whole Mac" or "just chat", and write a message. The first message waits for the model to load.
+- "Just chat" only talks: no files, no commands. To change that later, click `no access to files` below the message box.
+- "Whole Mac" works in your home folder. It reads there without asking, except in hidden folders and Library. Undo does not work there.
 - When the model wants to change a file or run a command, a box shows exactly what. Press `y` to allow or `n` to deny. The keys work only while the message box is empty.
 - **Read a command before you allow it.** A command runs with your full access and can reach files outside the folder. Undo covers only the chosen folder.
 - After a reply that changed files, `undo` shows what will change back before it does anything. It covers the last reply that changed something, also after a restart. Only the files of that reply change back.
 - A command that takes longer than 2 minutes goes on in the background. The chat stays busy until it ends. Stopping, denying another request or quitting ends the command too.
 - Type `/` to use one of your skills. Keep typing to filter, then press Return. The skill's instructions go along with that one message.
 - The Mac does not fall asleep by itself while the model works. It can while a request waits for your answer, or when you close the lid.
+
+## What a chat may do
+
+The second button below the message box sets this for each chat. It also works during a reply.
+
+| Choice | What happens |
+|---|---|
+| ask first | Reads in its folder. Asks before it changes or runs anything. |
+| allow edits | Also changes files in its folder. Still asks for commands. Not offered for "whole Mac", because undo does not work there. |
+| bypass permissions | Changes, deletes and runs anything on this Mac without asking, also outside its folder. A request that already waits is allowed too. |
+
+**With bypass, a mistake of the model happens at once.** Undo covers only the chat's folder. Every chat asks first again after the app was closed.
+
+## Approving from a notification
+
+When a chat needs an answer while you are in another app, a notification shows the request with `Approve` and `Deny`. Click the notification to open the chat.
+
+- macOS asks once whether Tiled may send notifications, when a chat first works in a folder. Allow it there, or later in System Settings.
+- Notifications disappear after a few seconds and stay in Notification Center. To keep them on screen, choose the persistent style in System Settings. `settings` in the app has a button for it.
+- A long command cannot be approved there, because part of it would be hidden. Click the notification to read all of it.
 
 ## Sessions
 
@@ -27,7 +49,6 @@ It needs LM Studio with these two models downloaded:
 - `+ new session` or Cmd+N starts another chat. The `+` beside a folder does the same in that folder.
 - A chat goes on working while you look at another one. A green dot that stands still means that it waits for your answer. A blinking dot means that it works.
 - Up to three chats can work at once. They must use the same model, because only one fits in memory.
-- "Allow edits in this chat" ends when the app closes.
 - Quitting stops running replies. A request that was still open then is never run.
 - If a folder was moved or deleted, its chats can still be read. To go on, choose the new folder.
 - Undo in a folder waits until other chats in that folder are finished.
