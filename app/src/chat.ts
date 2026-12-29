@@ -199,7 +199,7 @@ export function chatPane(about: About, frame: Frame): Pane {
     } catch (e) {
       return say(words(e).text)
     }
-    // What already waits is covered too.
+    // What already waits is covered too. For safe actions, the app itself answers what is safe.
     for (const e of state.entries) {
       if (e.kind !== 'ask' || !(mode === 'bypass' || (mode === 'edits' && e.ask.canAllowEdits))) continue
       const problem = await does.answer(e.ask.id, { kind: 'allow' })

@@ -387,6 +387,47 @@ async fn just_chat_has_no_tools_until_it_gets_a_folder() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn safe_actions_never_lose_a_file_or_show_a_secret() {
+    let shell = |command: &str| call("shell", json!({ "command": command }));
+    let steps = vec![
+        shell("mkdir -p sorted && mv a.txt sorted/ && cat sorted/a.txt"),
+        call("write", json!({ "path": "new.txt", "content": "made" })),
+        call("read", json!({ "path": "../other/a.txt" })),
+        shell("cp ../other/a.txt copy.txt"),
+        say("done"),
+    ];
+    let mut w = world(false, steps).await;
+    w.chat.set_mode(Mode::Safe).await.unwrap();
+    let t = w.turn(Answer::Deny(None)).await;
+    assert_eq!((t.outcome, t.asks.len()), (Outcome::Done, 0), "{:#?}", t.seen);
+    assert_eq!(fs::read_to_string(w.dir.join("sorted/a.txt")).unwrap(), "precious");
+    assert_eq!(fs::read_to_string(w.dir.join("copy.txt")).unwrap(), "outside");
+    assert!(shown(&t.seen).contains("outside") && w.dir.join("new.txt").exists());
+
+    // Each of these must ask. The person allows nothing.
+    fs::write(w.dir.join("b.txt"), "second").unwrap();
+    for step in [
+        call("read", json!({ "path": "../other/.env" })),
+        call("grep", json!({ "pattern": "KEY", "path": "../other" })),
+        call("shell", json!({ "command": "cat .env", "workdir": w.base.join("other") })),
+        shell("cat ../other/.env"),
+        shell("cd ../other && cat .env"),
+        shell("rm b.txt"),
+        shell("mv b.txt copy.txt"),
+        shell("echo gone > b.txt"),
+        shell("ls; rm b.txt"),
+        shell("python3 -c 'print(1)'"),
+    ] {
+        w.script.lock().unwrap().steps.extend([step.clone(), say("done")]);
+        let t = w.turn(Answer::Deny(Some("no".into()))).await;
+        assert!(!t.asks.is_empty(), "{step}: {:#?}", t.seen);
+        assert!(!shown(&t.seen).contains("plum-42"), "{step}");
+        assert_eq!(fs::read_to_string(w.dir.join("b.txt")).unwrap(), "second", "{step}");
+        assert_eq!(fs::read_to_string(w.dir.join("copy.txt")).unwrap(), "outside", "{step}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_chats_work_at_once_without_mixing() {
     let write = |file: &str| call("write", json!({ "path": file, "content": "x" }));
     let mut w = world(false, vec![write("one.txt"), write("two.txt"), say("Two is done."), say("One is done.")]).await;

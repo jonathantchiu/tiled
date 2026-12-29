@@ -10,6 +10,7 @@ pub mod models;
 pub mod notices;
 pub mod policy;
 pub mod record;
+pub mod safe;
 pub mod skills;
 pub mod terminal;
 pub mod theme;

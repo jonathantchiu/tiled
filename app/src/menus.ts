@@ -62,7 +62,7 @@ export function modelPicker(host: HTMLElement, now: () => Choice, change: (c: Ch
   return { element: pick, show }
 }
 
-const MODES: Record<Mode, readonly [string, string]> = { ask: ['asks first', 'asks'], edits: ['allows edits', 'edits'], bypass: ['bypasses permissions', 'bypass'] }
+const MODES: Record<Mode, readonly [string, string]> = { ask: ['asks first', 'asks'], edits: ['allows edits', 'edits'], safe: ['allows safe actions', 'safe'], bypass: ['bypasses permissions', 'bypass'] }
 
 /** The button that shows and changes what a chat may do. Without a mode, the chat has no tools and can be given some. */
 export function accessPicker(host: HTMLElement, now: () => Mode | null, does: { set(mode: Mode): void; whole(): void; folder(): void; /** Undo works, so edits can be allowed all at once. */ edits(): boolean }): { element: HTMLElement; show(): void } {
@@ -82,6 +82,7 @@ export function accessPicker(host: HTMLElement, now: () => Mode | null, does: { 
     const pop = menu(host, pick, 'l', ...(mode ? [
       choice('ask', 'ask first', 'before it changes or runs anything'),
       ...(does.edits() ? [choice('edits', 'allow edits', 'changes files in its folder, asks for commands')] : []),
+      choice('safe', 'allow safe actions', 'makes, copies and moves files and looks things up, anywhere on this Mac. Asks before it deletes, overwrites, runs programs or opens private files.'),
       choice('bypass', 'bypass permissions', 'changes, deletes and runs anything on this Mac without asking. ' + (does.edits() ? 'Undo covers only its folder.' : 'There is no undo.')),
     ] : [
       el('p', '', 'This chat cannot open files or run commands.'),

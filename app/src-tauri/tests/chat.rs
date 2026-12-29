@@ -887,6 +887,74 @@ async fn bypass_allows_everything_and_still_makes_the_copy_first() {
     assert!(seen.iter().any(|e| matches!(e, E::UndoReady { .. })));
 }
 
+/// A command as the engine asks for it, with the tool call that holds its exact text.
+fn command(s: &Setup, id: &str, text: &str) {
+    let tool = format!("t-{id}");
+    let source = json!({ "type": "tool", "messageID": "m1", "id": tool });
+    s.fake.event("session.tool.input.started", json!({ "assistantMessageID": "m1", "id": tool, "name": "shell" }));
+    s.fake.event("session.tool.called", json!({ "assistantMessageID": "m1", "id": tool, "input": { "command": text } }));
+    // The engine leaves out parts of a command here.
+    let request = json!({ "id": id, "sessionID": "ses_1", "action": "shell", "resources": ["ls"], "source": source });
+    s.fake.event("permission.asked", request.clone());
+    s.fake.state.lock().unwrap().pending.push(request);
+}
+
+#[tokio::test]
+async fn safe_actions_run_and_the_rest_asks() {
+    let mut s = setup().await;
+    s.chat.set_mode(Mode::Safe).await.unwrap();
+    s.chat.send("hi").await.unwrap();
+    command(&s, "p1", "ls -la");
+    assert_eq!(s.replied(1).await[0].copied, None, "looking needs no copy");
+    command(&s, "p2", "mkdir new && cp a.txt new/");
+    assert_eq!(s.replied(2).await[1].copied.as_deref(), Some("red"), "undo covers it");
+    s.fake.ask("p3", "webfetch", &["https://example.com"], Value::Null, false);
+    assert!(s.replied(3).await.iter().all(|r| r.body["decision"] == "once"));
+    command(&s, "p4", "rm a.txt");
+    assert_eq!(s.asked("p4").await.detail, ["rm a.txt"]);
+    s.fake.ask("p5", "shell", &["ls"], Value::Null, false); // its exact text is not known
+    s.asked("p5").await;
+    s.fake.edit("p6", ".env");
+    s.asked("p6").await;
+    assert_eq!(s.fake.replies().len(), 3);
+}
+
+#[tokio::test]
+async fn safe_actions_do_not_edit_a_file_without_undo() {
+    for works in [true, false] {
+        let mut s = setup().await;
+        if !works {
+            fs::create_dir_all(s.store.parent().unwrap()).unwrap();
+            fs::write(&s.store, "in the way").unwrap();
+        }
+        s.chat.set_mode(Mode::Safe).await.unwrap();
+        s.chat.send("hi").await.unwrap();
+        command(&s, "p1", "mkdir new"); // loses nothing, so it needs no undo
+        s.replied(1).await;
+        command(&s, "p2", "echo more >> a.txt");
+        if works {
+            s.replied(2).await;
+        } else {
+            s.asked("p2").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn choosing_safe_actions_allows_what_waits_and_is_safe() {
+    let mut s = setup().await;
+    s.chat.send("hi").await.unwrap();
+    command(&s, "p1", "ls");
+    s.asked("p1").await;
+    command(&s, "p2", "rm a.txt");
+    s.asked("p2").await;
+    s.chat.set_mode(Mode::Safe).await.unwrap();
+    s.replied(1).await;
+    s.until("p1", |e| matches!(e, E::Answered { id, allowed: true } if id == "p1")).await;
+    assert!(s.chat.answer("p1", Answer::Allow).await.is_err());
+    s.chat.answer("p2", Answer::Deny(None)).await.unwrap();
+}
+
 #[tokio::test]
 async fn bypass_can_be_turned_off_during_a_reply() {
     let mut s = setup().await;

@@ -1,6 +1,6 @@
 export type Level = 'low' | 'high'
 /** What a chat may do without asking. Matches Mode in chat.rs. */
-export type Mode = 'ask' | 'edits' | 'bypass'
+export type Mode = 'ask' | 'edits' | 'safe' | 'bypass'
 /** Whether notifications of this app are shown. Matches Allowed in notices.rs. */
 export type Notices = 'unasked' | 'off' | 'brief' | 'lasting'
 export type Kind = 'edit' | 'command' | 'outside' | 'secret' | 'web' | 'other'

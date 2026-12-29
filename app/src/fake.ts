@@ -66,7 +66,7 @@ async function script(chat: Chat, text: string) {
     for (const delta of words.match(/\s*\S+\s*/g) ?? []) await say({ type: 'text', message, delta }, 15)
   }
   const ask = async (e: Omit<Extract<ChatEvent, { type: 'ask' }>['ask'], 'id'>) => {
-    if (chat.mode === 'bypass') return { kind: 'allow' } satisfies Answer
+    if (chat.mode === 'bypass' || (chat.mode === 'safe' && e.canAllowEdits)) return { kind: 'allow' } satisfies Answer
     const id = 'p' + ++n
     const reply = new Promise<Answer>(r => (chat.answered = r))
     await say({ type: 'ask', ask: { id, ...e } })

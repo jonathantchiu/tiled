@@ -65,13 +65,29 @@ pub fn inside(dir: &Path, path: &str) -> Option<PathBuf> {
     resolve(dir, path)?.strip_prefix(root).ok().map(Path::to_path_buf)
 }
 
-fn home() -> Option<PathBuf> {
+/// Files that usually hold keys or passwords.
+fn is_key(name: &str) -> bool {
+    let name = name.to_lowercase();
+    let (stem, end) = name.rsplit_once('.').unwrap_or((&name, ""));
+    let known = ["credentials", "credentials.json", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".htpasswd"];
+    known.contains(&name.as_str())
+        || ["pem", "key", "p8", "p12", "pfx", "ppk", "jks", "kdbx", "keychain", "keychain-db"].contains(&end)
+        || (["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].iter().any(|k| name.starts_with(k)) && end != "pub")
+        || (stem == "secrets" && ["json", "yaml", "yml", "toml"].contains(&end))
+        || (name.contains("password") && ["", "txt", "csv", "md", "rtf", "doc", "docx", "xls", "xlsx", "numbers", "pages", "pdf", "json"].contains(&end))
+}
+
+pub fn is_secret_name(name: &str) -> bool {
+    is_env(name) || is_key(name)
+}
+
+pub fn person_home() -> Option<PathBuf> {
     std::env::home_dir()?.canonicalize().ok()
 }
 
 /// True for the person's home folder and every folder that contains it.
 pub fn holds_home(dir: &Path) -> bool {
-    resolve(dir, "").zip(home()).is_some_and(|(dir, home)| home.starts_with(dir))
+    resolve(dir, "").zip(person_home()).is_some_and(|(dir, home)| home.starts_with(dir))
 }
 
 /// In a chat about the whole home folder, its hidden folders and Library are private. Keys, passwords and app data are there.
@@ -81,18 +97,18 @@ fn is_private(home: &Path, dir: &Path, path: &str) -> bool {
     home.starts_with(dir) && first.is_some_and(|name| name.starts_with('.') || name == "library")
 }
 
-/// True for a .env file, named directly or reached through a shortcut, and for what is private in the home folder.
+/// True for a .env file or a file with keys, named directly or reached through a shortcut, and for what is private in the home folder.
 pub fn is_secret(dir: &Path, path: &str) -> bool {
-    let named = |p: &Path| p.file_name().is_some_and(|n| is_env(&n.to_string_lossy()));
-    named(Path::new(path)) || resolve(dir, path).is_none_or(|p| named(&p)) || home().is_none_or(|home| is_private(&home, dir, path))
+    let named = |p: &Path| p.file_name().is_some_and(|n| is_secret_name(&n.to_string_lossy()));
+    named(Path::new(path)) || resolve(dir, path).is_none_or(|p| named(&p)) || person_home().is_none_or(|home| is_private(&home, dir, path))
 }
 
 fn safe_path(dir: &Path, path: &str) -> bool {
     dir.join(path).exists() && inside(dir, path).is_some() && !is_secret(dir, path)
 }
 
-/// True when a content search could print a .env file. OpenCode searches hidden files by default.
-fn could_show_env(path: &Path, include: Option<&str>) -> bool {
+/// True when a content search could print a .env file or a file with keys. OpenCode searches hidden files by default.
+pub fn could_show_env(path: &Path, include: Option<&str>) -> bool {
     // Only a plain pattern like *.txt can rule .env files out.
     let extension = include
         .and_then(|i| i.strip_prefix("*."))
@@ -114,7 +130,7 @@ fn could_show_env(path: &Path, include: Option<&str>) -> bool {
                 if name != ".git" {
                     folders.push(entry.path());
                 }
-            } else if is_env(&name) && extension.as_ref().is_none_or(|e| name.to_lowercase().ends_with(e)) {
+            } else if is_secret_name(&name) && extension.as_ref().is_none_or(|e| name.to_lowercase().ends_with(e)) {
                 return true;
             }
         }

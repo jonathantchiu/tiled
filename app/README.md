@@ -28,9 +28,27 @@ The second button below the message box sets this for each chat. It also works d
 |---|---|
 | ask first | Reads in its folder. Asks before it changes or runs anything. |
 | allow edits | Also changes files in its folder. Still asks for commands. Not offered for "whole Mac", because undo does not work there. |
+| allow safe actions | Also does what loses nothing, anywhere on this Mac. See the list below. Asks for everything else. |
 | bypass permissions | Changes, deletes and runs anything on this Mac without asking, also outside its folder. A request that already waits is allowed too. |
 
 **With bypass, a mistake of the model happens at once.** Undo covers only the chat's folder. Every chat asks first again after the app was closed.
+
+### Safe actions
+
+| Without asking | Asks first |
+|---|---|
+| Reads, lists and searches files and folders | Deletes, empties or overwrites a file, or moves it to the Trash |
+| Makes, copies, moves and renames files, never over an existing one | Opens passwords, keys, `.env` files, hidden folders or Library |
+| Edits files while undo works | Edits files in a chat for the whole Mac, because undo does not work there |
+| Runs `git status`, `log`, `diff`, `add` and `commit` | Runs `git push` and all other git commands |
+| Searches the web and opens web pages | Runs scripts, tests, builds, installs, uploads and `sudo` |
+
+- Only commands that Tiled knows run without asking. A command with a variable, a loop or an unknown option asks, even when it is harmless.
+- **Undo covers only the chat's folder.** This mode can also move files and change parts of files outside it. Those changes do not come back with undo.
+- **The model can read your files and open web pages.** A web page with hidden instructions could make it put text from a file into a web address. Use ask first for work with private documents.
+- Private files are recognized by name and place. A password in a file with an ordinary name is not recognized.
+- Tiled checks a command just before it runs. If another program changes the same files at that moment, the check can be out of date.
+- `git log` and `git show` can print a private file that was committed once and removed later.
 
 ## Approving from a notification
 

@@ -6,6 +6,7 @@ use crate::{
     models::CONTEXT,
     policy::{self, Permission},
     record::{self, Record},
+    safe,
     undo::{self, Change, Point},
 };
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,8 @@ pub enum Mode {
     Ask,
     /// Also changing files in its folder that undo covers.
     Edits,
+    /// Also what loses nothing and shows no passwords, anywhere on this Mac. See safe.rs.
+    Safe,
     /// Everything.
     Bypass,
 }
@@ -503,6 +506,9 @@ impl Task {
             Command::SetModel(model, level, r) => drop(r.send(self.set_model(&model, level).await)),
             Command::SetMode(mode, r) => {
                 self.set_mode(mode);
+                if mode == Mode::Safe {
+                    self.allow_what_is_safe().await;
+                }
                 let _ = r.send(Ok(()));
             }
             Command::Shorten(r) => drop(r.send(self.shorten().await)),
@@ -968,6 +974,12 @@ impl Task {
                 return;
             }
         }
+        if self.mode() == Mode::Safe && self.is_safe(&p).await {
+            if self.api.allow(&self.session, &p.id).await.is_err() {
+                self.turn.handled.remove(&p.id);
+            }
+            return;
+        }
         let mut ask = ask::describe(&self.dir, &p, self.turn.tools.get(&source).map(|t| &t.input));
         let shared = policy::changes_files(&p) && self.shared.folders.others_change(&self.session, &self.dir);
         if shared {
@@ -992,6 +1004,40 @@ impl Task {
         ask.no_undo = self.turn.no_undo && policy::changes_files(&p);
         self.turn.asked.insert(p.id.clone(), p);
         self.emit(ChatEvent::Ask { ask });
+    }
+
+    /// Whether "allow safe actions" covers it. Makes the copy for undo first when it changes something.
+    async fn is_safe(&mut self, p: &Permission) -> bool {
+        let level = |chat: &Self| {
+            let input = p.source.as_ref().and_then(|s| chat.turn.tools.get(&s.id)).map(|t| &t.input);
+            safe::judge(&chat.dir, p, input)
+        };
+        let before = match level(self) {
+            None => return false,
+            Some(safe::Level::Read) => return true,
+            before => before,
+        };
+        // Undo in one chat would also take back what the other one did.
+        if self.shared.folders.others_change(&self.session, &self.dir) {
+            return false;
+        }
+        let undo = self.ready_to_undo().await;
+        // The copy can take a while, so look again.
+        if level(self) != before || (before == Some(safe::Level::Edit) && undo.is_err()) {
+            return false;
+        }
+        self.shared.folders.changes(&self.session);
+        true
+    }
+
+    /// For requests that already waited when the mode was chosen.
+    async fn allow_what_is_safe(&mut self) {
+        for p in self.turn.asked.values().cloned().collect::<Vec<_>>() {
+            if self.at_home().await == Ok(true) && self.is_safe(&p).await && self.api.allow(&self.session, &p.id).await.is_ok() {
+                self.turn.asked.remove(&p.id);
+                self.emit(ChatEvent::Answered { id: p.id, allowed: true });
+            }
+        }
     }
 
     /// Where copies for undo are kept.
